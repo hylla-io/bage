@@ -2357,9 +2357,13 @@ fn goto_locations(resp: lt::GotoDefinitionResponse) -> Vec<SymbolLocation> {
 
 const PREPARE_CALL_HIERARCHY: &str = "textDocument/prepareCallHierarchy";
 const OUTGOING_CALLS: &str = "callHierarchy/outgoingCalls";
+const DEFINITION: &str = "textDocument/definition";
+const IMPLEMENTATION: &str = "textDocument/implementation";
+const IMPLEMENTATION_CAPABILITY: &str = "implementationProvider";
 
 /// One position question in a batch: the arguments the single-position
-/// query takes, for [`Client::prepare_call_hierarchy_many`].
+/// query takes, for [`Client::prepare_call_hierarchy_many`],
+/// [`Client::definition_many`] and [`Client::implementation_many`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PositionQuery<'a> {
     /// The document's path.
@@ -4459,6 +4463,78 @@ impl Client {
             .into_iter()
             .zip(targets)
             .map(|(answer, target)| answer.and_then(|v| decode_outgoing_calls(target, v)))
+            .collect()
+    }
+
+    /// [`Client::definition`] for every query in `queries`, with up to
+    /// `in_flight` requests sent and unanswered at once. Returns one outcome
+    /// per query, in the order given; each is the outcome the single call
+    /// gives for that query, its retries and error taxonomy included. A batch
+    /// exists so a graph build pays the server's answer time once per window
+    /// of questions rather than once per question.
+    ///
+    /// The server answers in its own order and each answer is matched to its
+    /// query by request id. A query's document is opened just before its
+    /// request goes out; a query that would change the text of a document
+    /// already open waits until every earlier request is answered.
+    /// `in_flight` of one is the single call, one query after another.
+    pub fn definition_many(
+        &mut self,
+        queries: &[PositionQuery<'_>],
+        in_flight: NonZeroUsize,
+    ) -> Vec<Result<Vec<SymbolLocation>, LspError>> {
+        self.goto_many(DEFINITION, queries, in_flight)
+    }
+
+    /// [`Client::implementation`] for every query in `queries`, with up to
+    /// `in_flight` requests sent and unanswered at once; the batch form of
+    /// [`Client::definition_many`], with the same ordering and retry
+    /// discipline.
+    ///
+    /// The capability is checked once, before anything is sent: a server that
+    /// did not advertise `implementationProvider` is asked nothing, no
+    /// document is opened, and every query gets [`LspError::Unsupported`].
+    pub fn implementation_many(
+        &mut self,
+        queries: &[PositionQuery<'_>],
+        in_flight: NonZeroUsize,
+    ) -> Vec<Result<Vec<SymbolLocation>, LspError>> {
+        if self
+            .require_capability(IMPLEMENTATION, IMPLEMENTATION_CAPABILITY)
+            .is_err()
+        {
+            return queries
+                .iter()
+                .map(|_| {
+                    Err(LspError::Unsupported {
+                        method: IMPLEMENTATION.to_string(),
+                        capability: IMPLEMENTATION_CAPABILITY.to_string(),
+                    })
+                })
+                .collect();
+        }
+        self.goto_many(IMPLEMENTATION, queries, in_flight)
+    }
+
+    /// The pipelined form of [`Client::goto`]: one `method` request per query,
+    /// each answer decoded as a goto-style response.
+    fn goto_many(
+        &mut self,
+        method: &str,
+        queries: &[PositionQuery<'_>],
+        in_flight: NonZeroUsize,
+    ) -> Vec<Result<Vec<SymbolLocation>, LspError>> {
+        let asks = queries
+            .iter()
+            .map(|q| Ask {
+                path: q.path,
+                open: Some((q.path, q.content)),
+                params: position_params(q.path, q.line, q.character),
+            })
+            .collect();
+        self.query_many(method, asks, in_flight)
+            .into_iter()
+            .map(|answer| answer.and_then(|v| decode_goto(method, v)))
             .collect()
     }
 
@@ -12353,6 +12429,191 @@ mod tests {
         }
     }
 
+    /// The one location a reordering server reports for the position `params`
+    /// asks about: on the asked file, a hundred lines below the asked line, so
+    /// an answer matched to the wrong query shows.
+    fn location_of(params: &Value) -> Value {
+        let line = params["position"]["line"].as_u64().unwrap_or(0) + 100;
+        json!([{
+            "uri": params["textDocument"]["uri"].clone(),
+            "range": {
+                "start": {"line": line, "character": 0},
+                "end": {"line": line, "character": 4},
+            },
+        }])
+    }
+
+    fn line_queries(path: &'static str, count: u32) -> Vec<PositionQuery<'static>> {
+        (0..count)
+            .map(|line| PositionQuery {
+                path,
+                content: "fn a() {}\n",
+                line,
+                character: 3,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn definition_many_matches_each_answer_to_its_position_when_replies_reorder() {
+        let (client_conn, server_conn) = conn_pair();
+        // Holds more than the limit, so a client that sent more would show.
+        let (_, peak) = spawn_reordering_server(server_conn, 6, |method, params| {
+            (method == DEFINITION).then(|| Ok(location_of(params)))
+        });
+        let mut c = query_client(client_conn);
+        let queries = line_queries("/work/main.rs", 10);
+        let answers = c.definition_many(&queries, in_flight(4));
+        assert_eq!(answers.len(), queries.len(), "one outcome per query");
+        for (i, answer) in answers.into_iter().enumerate() {
+            let found = answer.unwrap_or_else(|e| panic!("q{i}: {e}"));
+            assert_eq!(found.len(), 1, "q{i}");
+            assert_eq!(found[0].path, "/work/main.rs", "q{i}");
+            assert_eq!(
+                found[0].start_line,
+                i as u32 + 100,
+                "answer {i} is query {i}'s own"
+            );
+        }
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            4,
+            "the server held four requests at once: the client pipelined up to its limit, no further"
+        );
+    }
+
+    #[test]
+    fn definition_many_opens_each_document_once_before_its_questions() {
+        let (client_conn, server_conn) = conn_pair();
+        let (seen, peak) = spawn_reordering_server(server_conn, 5, |method, params| {
+            (method == DEFINITION).then(|| Ok(location_of(params)))
+        });
+        let mut c = query_client(client_conn);
+        let files = [
+            ("/work/a.rs", "fn a0() {}\nfn a1() {}\nfn a2() {}\n"),
+            ("/work/b.rs", "fn b0() {}\nfn b1() {}\nfn b2() {}\n"),
+            ("/work/c.rs", "fn c0() {}\nfn c1() {}\nfn c2() {}\n"),
+        ];
+        let queries: Vec<PositionQuery<'_>> = files
+            .iter()
+            .flat_map(|(path, content)| {
+                (0..3).map(move |line| PositionQuery {
+                    path,
+                    content,
+                    line,
+                    character: 3,
+                })
+            })
+            .collect();
+        let answers = c.definition_many(&queries, in_flight(3));
+        for (q, answer) in queries.iter().zip(answers) {
+            let found = answer.unwrap_or_else(|e| panic!("{}:{}: {e}", q.path, q.line));
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].path, q.path);
+            assert_eq!(found[0].start_line, q.line + 100);
+        }
+        let seen = lock(&seen).clone();
+        for (path, _) in files {
+            let uri = file_uri(path).to_string();
+            let about = |params: &Value| params["textDocument"]["uri"] == json!(uri);
+            let opens: Vec<usize> = (0..seen.len())
+                .filter(|&i| seen[i].0 == "textDocument/didOpen" && about(&seen[i].1))
+                .collect();
+            let first_question = (0..seen.len())
+                .find(|&i| seen[i].0 == DEFINITION && about(&seen[i].1))
+                .expect("asked");
+            assert_eq!(opens.len(), 1, "{path} opened once for three questions");
+            assert!(
+                opens[0] < first_question,
+                "{path} opened before it is asked about"
+            );
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 3, "pipelined up to the limit");
+    }
+
+    #[test]
+    fn definition_many_in_flight_one_sends_one_request_at_a_time() {
+        let (client_conn, server_conn) = conn_pair();
+        let (_, peak) = spawn_reordering_server(server_conn, 8, |method, params| {
+            (method == DEFINITION).then(|| Ok(location_of(params)))
+        });
+        let mut c = query_client(client_conn);
+        let queries = line_queries("/work/main.rs", 4);
+        for answer in c.definition_many(&queries, NonZeroUsize::MIN) {
+            answer.expect("answered");
+        }
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            1,
+            "never two unanswered at once"
+        );
+    }
+
+    #[test]
+    fn a_refused_definition_in_a_batch_is_retried_without_holding_up_the_rest() {
+        let (client_conn, server_conn) = conn_pair();
+        let asked = Arc::new(Mutex::new(HashMap::<u64, usize>::new()));
+        let tally = Arc::clone(&asked);
+        let (seen, _) = spawn_reordering_server(server_conn, 4, move |method, params| {
+            if method != DEFINITION {
+                return None;
+            }
+            let line = params["position"]["line"].as_u64().unwrap_or(0);
+            let n = {
+                let mut tally = lock(&tally);
+                let n = tally.entry(line).or_default();
+                *n += 1;
+                *n
+            };
+            Some(match line {
+                3 if n == 1 => Err("content modified".to_string()),
+                5 => Err("still indexing".to_string()),
+                _ => Ok(location_of(params)),
+            })
+        });
+        let mut c = query_client(client_conn);
+        let queries = line_queries("/work/main.rs", 8);
+        let answers = c.definition_many(&queries, in_flight(4));
+        for (i, answer) in answers.into_iter().enumerate() {
+            if i == 5 {
+                match answer {
+                    Err(LspError::QueryDeadline {
+                        method, path, last, ..
+                    }) => {
+                        assert_eq!(method, DEFINITION);
+                        assert_eq!(path, "/work/main.rs");
+                        assert!(last.contains("still indexing"), "{last}");
+                    }
+                    other => panic!("line 5 refused forever: want QueryDeadline, got {other:?}"),
+                }
+                continue;
+            }
+            let found = answer.unwrap_or_else(|e| panic!("q{i}: {e}"));
+            assert_eq!(found[0].start_line, i as u32 + 100);
+        }
+        let asked = lock(&asked).clone();
+        assert_eq!(asked[&3], 2, "a refusal is retried once it is answered");
+        assert!(asked[&5] > 1, "a refusal is retried until the deadline");
+        for i in [0, 1, 2, 4, 6, 7] {
+            assert_eq!(asked[&i], 1, "line {i} answered first time, asked once");
+        }
+        // The refused line's tries span the others' requests: they were not held back.
+        let seen = lock(&seen).clone();
+        let line_of = |params: &Value| params["position"]["line"].as_u64();
+        let sent: Vec<u64> = seen
+            .iter()
+            .filter(|(method, _, _)| method == DEFINITION)
+            .filter_map(|(_, params, _)| line_of(params))
+            .collect();
+        let first = sent.iter().position(|&l| l == 5).expect("line 5 asked");
+        let last = sent.iter().rposition(|&l| l == 5).expect("line 5 asked");
+        assert!(first < last, "line 5 was asked again after its refusal");
+        assert!(
+            sent[first + 1..last].iter().any(|&l| l != 5),
+            "another line was asked while line 5 was being retried: {sent:?}"
+        );
+    }
+
     // ---- answers given while the ready signal is withdrawn ----
 
     /// rust-analyzer's status notification, `health: ok`.
@@ -13120,6 +13381,69 @@ mod tests {
             "a link resolves to the implementing NAME span"
         );
         assert_eq!(count(&log, "textDocument/implementation"), 1);
+    }
+
+    #[test]
+    fn implementation_many_without_the_capability_sends_nothing_and_says_unsupported() {
+        let (client_conn, server_conn) = conn_pair();
+        let log = spawn_capable_server(server_conn, json!({}), |method, _| match method {
+            "textDocument/implementation" => Some(Ok(json!([]))),
+            _ => None,
+        });
+        let mut c = capable_client(client_conn);
+        let queries = line_queries("/work/a.rs", 3);
+        let answers = c.implementation_many(&queries, in_flight(2));
+        assert_eq!(answers.len(), queries.len(), "one outcome per query");
+        for (i, answer) in answers.into_iter().enumerate() {
+            match answer {
+                Err(LspError::Unsupported { method, capability }) => {
+                    assert_eq!(method, "textDocument/implementation", "q{i}");
+                    assert_eq!(capability, "implementationProvider", "q{i}");
+                }
+                other => panic!("q{i}: want Unsupported, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            count(&log, "textDocument/implementation"),
+            0,
+            "an unsupported batch never asks"
+        );
+        assert_eq!(
+            count(&log, "textDocument/didOpen"),
+            0,
+            "an unsupported batch opens nothing"
+        );
+    }
+
+    #[test]
+    fn implementation_many_with_the_capability_matches_each_answer_to_its_position() {
+        let (client_conn, server_conn) = conn_pair();
+        let log = spawn_capable_server(
+            server_conn,
+            json!({"implementationProvider": true}),
+            |method, params| {
+                (method == "textDocument/implementation").then(|| Ok(location_of(params)))
+            },
+        );
+        let mut c = capable_client(client_conn);
+        let queries = line_queries("/work/a.rs", 6);
+        let answers = c.implementation_many(&queries, in_flight(3));
+        assert_eq!(answers.len(), queries.len(), "one outcome per query");
+        for (i, answer) in answers.into_iter().enumerate() {
+            let found = answer.unwrap_or_else(|e| panic!("q{i}: {e}"));
+            assert_eq!(found.len(), 1, "q{i}");
+            assert_eq!(found[0].path, "/work/a.rs", "q{i}");
+            assert_eq!(
+                found[0].start_line,
+                i as u32 + 100,
+                "answer {i} is query {i}'s own"
+            );
+        }
+        assert_eq!(
+            count(&log, "textDocument/implementation"),
+            queries.len(),
+            "one implementation request per query went out"
+        );
     }
 
     #[test]
