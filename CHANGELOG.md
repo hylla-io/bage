@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.22.0 — batched definition and implementation queries
+
+### Added
+
+- `lsp::Client::definition_many` and `lsp::Client::implementation_many` take a slice of
+  `PositionQuery` and an `in_flight` window, and return one `Result<Vec<SymbolLocation>, LspError>`
+  per query, in the order given. Each query gives the outcome the single call gives for it,
+  retries and error taxonomy included. Requests are pipelined up to the window, so the server's
+  answer time is paid once per window of questions rather than once per question.
+- `implementation_many` checks `implementationProvider` once, before anything is sent. A server
+  without it is asked nothing, and every query gets `LspError::Unsupported`.
+- All existing API is unchanged.
+
 ## 0.21.0 — C, C++, C#, Java and Ruby leave bage (source breaks)
 
 ### Source breaks
