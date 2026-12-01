@@ -82,6 +82,20 @@ let res = ed.read("main.go", &ReadOptions { symbol: "Greet".into(), include_cont
 // res.blocks[i] = {kind, name, start_line, end_line, start_byte, end_byte, region_hash, content}
 ```
 
+Every link and every piece of code of a Markdown or MDX file, from the bytes alone:
+
+```rust
+let of = bage::inspect::open_file("README.md")?;
+let spans = bage::markdown::extract_markdown_spans(&of)?; // Err(Usage) for a file in another language
+// spans.links[i] = {kind: inline|reference|autolink|image, start_byte, end_byte, text,
+//                   destination, path, fragment, reference: {label, definition}, section}
+// spans.code[i]  = {kind: span|fenced, start_byte, end_byte, text, language, section}
+```
+
+`section` is the outline `Block` of the heading whose section holds the link or code. A
+reference whose label no definition matches is listed with no destination and no
+definition. A link inside code is no link; the grammar gives no bare URL, so none is listed.
+
 The hash primitives a host mirrors for cross-system agreement are exported:
 `bage::normalize::normalize`, `bage::hashing::{raw_hash, norm_hash}`,
 `bage::region::hash_region`, `bage::parser::Lang::for_path`.
