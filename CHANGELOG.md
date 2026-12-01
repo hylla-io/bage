@@ -14,22 +14,33 @@
 
 - Light grammars: blocks come from the grammar; there is no language-server work for them.
   - Ruby (`.rb`, `.gemspec`, `.rake`, `.podspec`, `Rakefile`, `Gemfile`, `Podfile`,
-    `Fastfile`, `Brewfile`, `Vagrantfile`, `config.ru`): classes, modules and methods. A file of
-    top-level calls only (a Podfile, a Gemfile) has no blocks.
+    `Fastfile`, `Brewfile`, `Vagrantfile`, `config.ru`): classes, modules and methods; a
+    `class << self` is named by the object it opens. A file of top-level calls only (a Podfile, a
+    Gemfile) has no blocks.
   - Dockerfile (`Dockerfile`, `Dockerfile.*`, `*.Dockerfile`, `Containerfile`,
-    `Containerfile.*`): each instruction; a `FROM … AS name` is named by its stage name.
-  - SQL (`.sql`): each statement, named by the table it creates or writes, else by its first
-    words.
-  - INI (`.ini`, `.cfg`): each section, named by its title, and each setting before the first
-    section.
+    `Containerfile.*`, the base name in any case): each instruction; a `FROM … AS name` is
+    named by its stage name. A known extension wins (`Dockerfile.md` is Markdown), and
+    `Dockerfile.dockerignore` and a backup (`.bak`, `.orig`, `.rej`, `.swp`, `.swo`, a
+    trailing `~`) are text.
+  - SQL (`.sql`): each statement, named by the index `CREATE INDEX` makes, else by the table it
+    creates, updates, deletes from or writes, else by its first words.
+  - INI (`.ini`, and `.cfg` when its first line that is neither blank nor a comment opens a
+    `[section]`): each section, named by its title, and each setting before the first section.
+    Any other `.cfg` (HAProxy, GRUB) is text.
   - pip requirements (`requirements.txt`, `requirements-*.txt`, `requirements_*.txt`, a `.txt`
-    directly in a `requirements` folder): one block per requirement, named by its package.
+    directly in a `requirements` folder, all in any case): one block per requirement, named by
+    its package.
   - zsh (`.zsh`, `.zshrc`, `.zshenv`, `.zprofile`): functions.
   - PowerShell (`.ps1`, `.psm1`, `.psd1`): functions, classes, class members, enums.
   - go.mod: each directive, and each line of a `require` or `replace` block, named by its module
-    path. `go.work` stays text: the grammar does not know its `use` directive.
+    path; a comment inside a block does not name it. `go.work` stays text: the grammar does not know its `use` directive.
   - Protocol Buffers (`.proto`): messages, enums, services and rpcs.
   - reStructuredText (`.rst`): section titles and directives.
+  - A block of these languages ends at its last byte that is no line break, so a whole-block
+    replacement with no final line break never joins two lines.
+- `Lang::for_file(path, bytes)`: `Lang::for_path`, checked against the bytes where an extension
+  names several formats (`.cfg`, `.manifest`). `open_file`, `open_bytes` and an editing
+  session choose the language with it.
 - Justfiles (`justfile`, `Justfile`, `.justfile`, `*.just`), read by bage's own line-based
   parser: the only grammar crate needs another tree-sitter release. Blocks: each recipe, from
   the comment and attribute lines directly above it to its last body line; each assignment
@@ -44,9 +55,11 @@
   (functions, classes, rules) are listed after the outer block that holds them, at their bytes
   in the whole file, so `bage show` lists them and `bage apply` edits them, region_hash and
   relocation included. `parse_health` reports their defects too. A script or style in another
-  language (`lang="coffee"`, `lang="scss"`) stays one block.
+  language (`lang="coffee"`, `lang="scss"`), and a script whose `type` is no JavaScript type
+  (`application/ld+json`), stays one block.
 - More names map to grammars bage had: `.jsonc` and `.webmanifest` to JSON; `.cff` to YAML;
-  `.plist`, `.svg`, `.wxs`, `.wxl`, `.manifest` and `.xsl` to XML; `.mdx` to Markdown.
+  `.plist`, `.svg`, `.wxs`, `.wxl`, `.manifest` (when it starts with `<`) and `.xsl` to XML;
+  `.mdx` to Markdown.
 - Dependencies: `tree-sitter-containerfile`, `tree-sitter-sequel`, `tree-sitter-ini`,
   `tree-sitter-requirements`, `tree-sitter-zsh`, `tree-sitter-powershell`,
   `tree-sitter-gomod-orchard`, `tree-sitter-proto` and `tree-sitter-rst`, pinned exactly, and
@@ -57,6 +70,9 @@
 
 - A Dockerfile, an `.mdx` file, a justfile, a component file and the names above no longer
   parse as `line` blocks.
+- A Bash outline lists its functions only. It no longer lists `declare`, `readonly`, `export`
+  and `local` lines (`declaration_command`), `$name` expansions (`simple_expansion`) or
+  `case` arms (`case_item`).
 - LSP languageIds are unchanged: `.rb` and the other new names still open as `plaintext`.
 
 ## 0.22.0 — batched definition and implementation queries

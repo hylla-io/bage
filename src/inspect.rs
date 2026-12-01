@@ -61,13 +61,13 @@ pub enum InspectError {
 pub struct OpenedFile {
     /// The file path that was opened (as supplied by the caller).
     pub path: String,
-    /// The language selected for the path via [`Lang::for_path`].
+    /// The language selected for the file via [`Lang::for_file`].
     pub lang: Lang,
     /// The parsed CST together with the source bytes it was parsed from.
     pub tree: Tree,
 }
 
-/// Reads `path`, selects a language with [`Lang::for_path`] (falling back to
+/// Reads `path`, selects a language with [`Lang::for_file`] (falling back to
 /// the grammar-free text mode for any type without a registered grammar, so
 /// ANY file opens), and parses it with the same tree-sitter adapter Båge
 /// edits with.
@@ -80,7 +80,7 @@ pub fn open_file(path: &str) -> Result<OpenedFile, InspectError> {
 }
 
 /// Parses `src` as the bytes of `path` with `parser`, the language chosen by
-/// [`Lang::for_path`] as [`open_file`] chooses it. Where the bytes come from
+/// [`Lang::for_file`] as [`open_file`] chooses it. Where the bytes come from
 /// is the caller's: a git blob, a buffer not yet written.
 ///
 /// The one parse a file needs. [`read_blocks`], [`read_placed_blocks`],
@@ -93,7 +93,7 @@ pub fn open_bytes(
     path: &str,
     src: &[u8],
 ) -> Result<OpenedFile, InspectError> {
-    let lang = Lang::for_path(path);
+    let lang = Lang::for_file(path, src);
     let tree = parser.parse(lang, src).map_err(|e| InspectError::Parse {
         path: path.to_string(),
         lang,
@@ -167,9 +167,12 @@ pub fn outline(tree: &Tree, lang: Lang) -> Vec<Symbol> {
     }
     let mut out = Vec::new();
     let misread = native.is_error();
-    // A data grammar names its blocks from the materialized tree alone, so
-    // walking the engine tree beside it would only cost time.
-    let twin = data_decl_kinds(lang).is_none().then_some(native);
+    // A data grammar, a Dockerfile and go.mod name their blocks from the
+    // materialized tree alone, so walking the engine tree beside it would
+    // only cost time.
+    let named_by_fields =
+        data_decl_kinds(lang).is_none() && !matches!(lang, Lang::Dockerfile | Lang::GoMod);
+    let twin = named_by_fields.then_some(native);
     walk_decls(&tree.root, twin, misread, &tree.source, lang, 0, &mut out);
     out
 }
@@ -294,11 +297,7 @@ fn walk_decls(
         let misread = misread || tc.is_none_or(|t| depth == 0 && t.has_error());
         if c.named && is_outline_kind(lang, &c.kind, depth) {
             let (name, name_range) = symbol_name(lang, c, tc.filter(|_| !misread), src);
-            let (end_byte, end_point) = if lang == Lang::Markdown {
-                md_unit_end(c)
-            } else {
-                (c.end_byte, c.end_point)
-            };
+            let (end_byte, end_point) = unit_end(lang, c, src);
             out.push(Symbol {
                 kind: c.kind.clone(),
                 name,
@@ -329,6 +328,57 @@ fn last_line(lang: Lang, start_byte: usize, end_byte: usize, end_point: Point) -
     }
     end_point.row + 1
 }
+
+/// Where an outline block of `lang` ends, and its point: a Markdown unit
+/// as [`md_unit_end`] cuts it, a block of a language in
+/// [`ENDS_BEFORE_LINE_BREAKS`] at its last byte that is no line break, any
+/// other node at its own end. The region resolver cuts its candidates the
+/// same way, so a shifted block relocates to the span the outline listed.
+pub(crate) fn unit_end(lang: Lang, n: &Node, src: &[u8]) -> (usize, Point) {
+    if lang == Lang::Markdown {
+        return md_unit_end(n);
+    }
+    if !ENDS_BEFORE_LINE_BREAKS.contains(&lang) {
+        return (n.end_byte, n.end_point);
+    }
+    if n.end_byte > src.len() {
+        return (n.end_byte, n.end_point);
+    }
+    let mut end = n.end_byte;
+    while end > n.start_byte && matches!(src[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    if end == n.end_byte {
+        return (n.end_byte, n.end_point);
+    }
+    let breaks = src[end..n.end_byte].iter().filter(|&&b| b == b'\n').count();
+    let row = n.end_point.row - breaks;
+    let col = if breaks == 0 {
+        n.end_point.col - (n.end_byte - end)
+    } else {
+        end - src[..end]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1)
+    };
+    (end, Point { row, col })
+}
+
+/// The languages whose grammars give a block the line breaks after it. A
+/// block that owned them would make a whole-block replacement with no
+/// final line break join two lines, so each block ends before them.
+const ENDS_BEFORE_LINE_BREAKS: [Lang; 10] = [
+    Lang::Ruby,
+    Lang::Dockerfile,
+    Lang::Sql,
+    Lang::Ini,
+    Lang::Requirements,
+    Lang::Zsh,
+    Lang::PowerShell,
+    Lang::GoMod,
+    Lang::Proto,
+    Lang::Rst,
+];
 
 /// Where a Markdown unit ends, and its point. tree-sitter-md puts the next
 /// line's container prefix (a nested list's indent, a quote's `>`) in a
@@ -516,8 +566,10 @@ fn data_decl_kinds(lang: Lang) -> Option<&'static [&'static str]> {
 /// belongs in `lang`'s outline. Data-format grammars use their fixed
 /// per-language kind set; a Dockerfile lists every instruction and go.mod
 /// every directive and requirement line; Ruby lists its classes, modules and
-/// methods and zsh its functions, as the substring rule would also take a
-/// symbol (`simple_symbol`), a superclass, a `case` arm or a variable name;
+/// methods and Bash and zsh their functions, as the substring rule would
+/// also take a symbol (`simple_symbol`), a superclass, a `case` arm
+/// (`case_item`), a variable name, an expansion (`simple_expansion`) or a
+/// `local` or `export` line (`declaration_command`);
 /// every other grammar keeps the exact substring-based [`is_decl_kind`]
 /// behavior.
 fn is_outline_kind(lang: Lang, kind: &str, depth: usize) -> bool {
@@ -534,7 +586,7 @@ fn is_outline_kind(lang: Lang, kind: &str, depth: usize) -> bool {
             kind,
             "class" | "module" | "method" | "singleton_method" | "singleton_class"
         ),
-        (Lang::Zsh, None) => kind == "function_definition",
+        (Lang::Bash | Lang::Zsh, None) => kind == "function_definition",
         (_, None) => is_decl_kind(kind),
     }
 }
@@ -583,6 +635,18 @@ fn symbol_name(
         ),
         // A Markdown block has no declared name.
         Lang::Markdown => (String::new(), None),
+        // `class << self` has no name field; it opens the object after `<<`.
+        Lang::Ruby if n.kind == "singleton_class" => {
+            let object = n
+                .children
+                .iter()
+                .skip_while(|c| c.kind != "<<")
+                .find(|c| c.named);
+            (
+                object.map(|o| node_text(o, src)).unwrap_or_default(),
+                object.map(at),
+            )
+        }
         Lang::Dockerfile
         | Lang::Sql
         | Lang::Ini
@@ -615,7 +679,7 @@ fn symbol_name(
 /// Dockerfile stage's alias (`FROM … AS build`), an INI section's title or
 /// a setting's key, a requirement's package, a PowerShell function, class or
 /// member name, a go.mod directive's first value (a require or replace line
-/// names itself; a block of them is unnamed), a protobuf name, an RST
+/// names itself; a block of them is unnamed, whatever comment opens it), a protobuf name, an RST
 /// section's title or a directive's type, or a justfile item's name.
 /// Empty when the block has none.
 fn light_name(lang: Lang, n: &Node, src: &[u8]) -> (String, Option<ByteRange>) {
@@ -643,7 +707,7 @@ fn light_name(lang: Lang, n: &Node, src: &[u8]) -> (String, Option<ByteRange>) {
         (Lang::GoMod, _) => n
             .children
             .iter()
-            .find(|c| c.named)
+            .find(|c| c.named && c.kind != "comment")
             .filter(|c| !c.kind.ends_with("_spec")),
         (Lang::Proto, _) => child(&["message_name", "enum_name", "service_name", "rpc_name"]),
         (Lang::Rst, "section") => child(&["title"]),
@@ -654,15 +718,33 @@ fn light_name(lang: Lang, n: &Node, src: &[u8]) -> (String, Option<ByteRange>) {
     node_name(found, src)
 }
 
-/// A SQL statement's name: the object it creates, changes or writes (the
-/// table of `CREATE TABLE users` or `INSERT INTO users`), else its leading
-/// keywords as written (`SELECT`).
+/// A SQL statement's name: the index `CREATE INDEX` makes, else the object
+/// it creates, changes or writes (the table of `CREATE TABLE users`,
+/// `INSERT INTO users`, `UPDATE users` or `DELETE FROM users`), else its
+/// leading keywords as written (`SELECT`).
 fn sql_statement_name(n: &Node, src: &[u8]) -> (String, Option<ByteRange>) {
     let head = match n.children.iter().find(|c| c.named) {
         Some(c) if !c.kind.starts_with("keyword_") => c,
         _ => n,
     };
-    if let Some(object) = head.children.iter().find(|c| c.kind == "object_reference") {
+    fn of_kind<'n>(p: &'n Node, kind: &str) -> Option<&'n Node> {
+        p.children.iter().find(|c| c.kind == kind)
+    }
+    if head.kind == "create_index"
+        && let Some(index) = of_kind(head, "identifier")
+    {
+        return node_name(Some(index), src);
+    }
+    // UPDATE holds its table in a relation; DELETE in the FROM after it.
+    let object = of_kind(head, "object_reference")
+        .or_else(|| of_kind(head, "relation").and_then(|r| of_kind(r, "object_reference")))
+        .or_else(|| {
+            (head.kind == "delete")
+                .then(|| of_kind(n, "from"))
+                .flatten()
+                .and_then(|f| of_kind(f, "object_reference"))
+        });
+    if let Some(object) = object {
         return node_name(Some(object), src);
     }
     let words: Vec<&Node> = head
@@ -1746,15 +1828,16 @@ mod tests {
     }
 
     /// An INI section, settings and all, is a block named by its title; a
-    /// setting before the first section is a block of its own.
+    /// setting before the first section is a block of its own. A block ends
+    /// at its last byte that is no line break.
     #[test]
     fn ini_lists_sections_and_top_level_settings() {
         assert_eq!(
             grammar_outline("config.ini"),
             rows(&[
-                ("setting", "root", 14, 26),
-                ("section", "server", 27, 65),
-                ("section", "database", 66, 108),
+                ("setting", "root", 14, 25),
+                ("section", "server", 27, 64),
+                ("section", "database", 66, 107),
             ])
         );
     }
@@ -1802,21 +1885,191 @@ mod tests {
 
     /// go.mod directives are blocks, and so is each line of a
     /// `require (…)` or `replace` block, named by its module path. The
-    /// grammar gives most directives the line breaks after them.
+    /// grammar gives most directives the line breaks after them; a block
+    /// ends before them.
     #[test]
     fn go_mod_lists_directives_and_one_block_per_requirement() {
         assert_eq!(
             grammar_outline("go.mod"),
             rows(&[
                 ("module_directive", "example.com/app", 0, 22),
-                ("go_directive", "1.25.0", 24, 35),
-                ("require_directive_multi", "", 35, 112),
-                ("require_spec", "github.com/stretchr/testify", 46, 82),
-                ("require_spec", "golang.org/x/sync", 83, 109),
-                ("replace_directive_single", "", 112, 146),
-                ("replace_spec", "example.com/old", 120, 146),
+                ("go_directive", "1.25.0", 24, 33),
+                ("require_directive_multi", "", 35, 110),
+                ("require_spec", "github.com/stretchr/testify", 46, 81),
+                ("require_spec", "golang.org/x/sync", 83, 108),
+                ("replace_directive_single", "", 112, 145),
+                ("replace_spec", "example.com/old", 120, 145),
             ])
         );
+    }
+
+    /// The outline of `src` opened as `path`, as (kind, name, start byte,
+    /// end byte).
+    fn outline_of(path: &str, src: &str) -> Vec<(String, String, usize, usize)> {
+        let opened = open_bytes(&Adapter::new(), path, src.as_bytes()).unwrap();
+        outline(&opened.tree, opened.lang)
+            .into_iter()
+            .map(|s| (s.kind, s.name, s.start_byte, s.end_byte))
+            .collect()
+    }
+
+    /// A comment on the first line inside `require (` or `replace (` does
+    /// not name the block.
+    #[test]
+    fn a_go_mod_block_is_not_named_by_a_comment_inside_it() {
+        let src = "module example.com/app\n\nrequire (\n\t// first\n\tgithub.com/a/b v1.0.0\n)\n\n\
+                   replace (\n\t// c\n\texample.com/old => ../old\n)\n";
+        let got = outline_of("go.mod", src);
+        let named: Vec<(&str, &str)> = got
+            .iter()
+            .map(|(k, n, _, _)| (k.as_str(), n.as_str()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("module_directive", "example.com/app"),
+                ("require_directive_multi", ""),
+                ("require_spec", "github.com/a/b"),
+                ("replace_directive_multi", ""),
+                ("replace_spec", "example.com/old"),
+            ]
+        );
+    }
+
+    /// A go.mod block listed without its line breaks is found again by its
+    /// hash after a line is added above it.
+    #[test]
+    fn a_go_mod_block_relocates_by_hash_after_a_shift() {
+        let src = "module example.com/app\n\ngo 1.25.0\n\nrequire example.com/x v1.0.0\n";
+        let opened = open_bytes(&Adapter::new(), "go.mod", src.as_bytes()).unwrap();
+        let b = read_blocks(&opened, false)
+            .into_iter()
+            .find(|b| b.kind == "go_directive")
+            .unwrap();
+        assert_eq!(&src[b.start_byte..b.end_byte], "go 1.25.0");
+        let added = "// a note\n";
+        let live = format!("{added}{src}");
+        let (s, e, st) =
+            region::resolve(&Adapter::new(), opened.lang, live.as_bytes(), &anchored(&b)).unwrap();
+        assert_eq!(st, region::ResolveStatus::Shifted);
+        assert_eq!(
+            (s, e),
+            (b.start_byte + added.len(), b.end_byte + added.len())
+        );
+    }
+
+    /// No block of the light languages ends in a line break: a whole-block
+    /// replacement then never joins two lines.
+    #[test]
+    fn light_language_blocks_end_before_their_line_breaks() {
+        for name in [
+            "greeter.rb",
+            "Dockerfile",
+            "schema.sql",
+            "config.ini",
+            "requirements.txt",
+            "functions.zsh",
+            "tools.ps1",
+            "go.mod",
+            "api.proto",
+            "guide.rst",
+        ] {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/grammars/");
+            let opened = open_file(&format!("{path}{name}")).unwrap();
+            let src = &opened.tree.source;
+            for s in outline(&opened.tree, opened.lang) {
+                let last = src[s.start_byte..s.end_byte].last().copied();
+                assert!(
+                    !matches!(last, Some(b'\n' | b'\r')),
+                    "{name}: {} {:?} ends in a line break",
+                    s.kind,
+                    s.name
+                );
+                let li = LineIndex::new(src);
+                assert_eq!(
+                    s.end_line,
+                    li.position_for_byte(s.end_byte).0,
+                    "{name}: {}",
+                    s.kind
+                );
+            }
+        }
+    }
+
+    /// UPDATE and DELETE are named by their table, as CREATE TABLE and
+    /// INSERT are; CREATE INDEX by the index it makes.
+    #[test]
+    fn sql_names_update_delete_and_create_index() {
+        let src = "UPDATE users SET name = 'x' WHERE id = 1;\n\
+                   DELETE FROM users WHERE id = 1;\n\
+                   CREATE INDEX idx_users_name ON users (name);\n\
+                   CREATE UNIQUE INDEX IF NOT EXISTS ix2 ON public.users (id);\n\
+                   SELECT id FROM users;\n";
+        let names: Vec<String> = outline_of("a.sql", src).into_iter().map(|r| r.1).collect();
+        assert_eq!(names, ["users", "users", "idx_users_name", "ix2", "SELECT"]);
+    }
+
+    /// `class << self` opens the object it names: the block is named by
+    /// it, never by a word in its body.
+    #[test]
+    fn a_ruby_singleton_class_is_named_by_the_object_it_opens() {
+        let src = "class Foo\n  class << self\n    private\n    def x; end\n  end\nend\n";
+        assert_eq!(
+            outline_of("a.rb", src),
+            rows(&[
+                ("class", "Foo", 0, 62),
+                ("singleton_class", "self", 12, 58),
+                ("method", "x", 42, 52),
+            ])
+        );
+    }
+
+    /// A Bash script lists its functions only: a declaration, an expansion
+    /// and a `case` arm are no blocks.
+    #[test]
+    fn bash_lists_functions_in_both_forms_and_nothing_else() {
+        assert_eq!(
+            grammar_outline("release.sh"),
+            rows(&[
+                ("function_definition", "log", 211, 284),
+                ("function_definition", "build", 286, 452),
+                ("function_definition", "ship", 454, 635),
+            ])
+        );
+    }
+
+    /// A HAProxy `.cfg` is no INI file: it opens as text, with no defects.
+    #[test]
+    fn a_cfg_file_that_is_not_ini_opens_as_text() {
+        let src = b"global\n    log 127.0.0.1 local0\n\nfrontend web\n    bind *:80\n";
+        let opened = open_bytes(&Adapter::new(), "haproxy.cfg", src).unwrap();
+        assert_eq!(opened.lang, Lang::Text);
+        assert!(parse_health(&opened).is_empty());
+        assert_eq!(outline(&opened.tree, opened.lang).len(), 5);
+    }
+
+    /// A component script whose `type` is no JavaScript type (JSON-LD, a
+    /// template) is one block: nothing parses inside it.
+    #[test]
+    fn a_component_script_of_another_type_stays_one_block() {
+        let src = "<script type=\"application/ld+json\">\n{\"a\": 1}\n</script>\n\n\
+                   <script type=\"module\">\nconst a = 1\n</script>\n\n\
+                   <script type=\"Text/JavaScript\">\nconst b = 2\n</script>\n";
+        for path in ["A.vue", "A.svelte", "A.astro"] {
+            let opened = open_bytes(&Adapter::new(), path, src.as_bytes()).unwrap();
+            assert_eq!(parse_health(&opened), Vec::new(), "{path}");
+            let kinds: Vec<(String, String)> = outline(&opened.tree, opened.lang)
+                .into_iter()
+                .map(|s| (s.kind, s.name))
+                .collect();
+            let declared: Vec<&str> = kinds
+                .iter()
+                .filter(|(k, _)| k == "lexical_declaration")
+                .map(|(_, n)| n.as_str())
+                .collect();
+            assert_eq!(declared, ["a", "b"], "{path}: {kinds:?}");
+            assert_eq!(opened.tree.embedded().len(), 2, "{path}");
+        }
     }
 
     /// A protobuf message, enum, service and rpc, each named by its name.

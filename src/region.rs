@@ -264,8 +264,10 @@ fn checked_range(r: &Region) -> Result<(usize, usize), ResolveError> {
 /// only-child commonly share a span, and counting that span twice would
 /// falsely report Ambiguous, so spans are de-duplicated.
 ///
-/// A Markdown candidate is the node's span cut the way the outline cuts it
-/// ([`crate::inspect::md_unit_end`]): a host echoes the listed span's hash,
+/// A candidate is the node's span cut the way the outline cuts it
+/// ([`crate::inspect::unit_end`]): a block of a language whose blocks end
+/// before their line breaks is a candidate without them. For Markdown: a
+/// host echoes the listed span's hash,
 /// and the raw node can also own the next line's container prefix. The
 /// normalized hash drops a trailing indent, so the raw node would match and a
 /// replacement would eat the indent; a trailing `>` hashes differently, so a
@@ -283,12 +285,7 @@ fn match_nodes(tree: &crate::parser::Tree, src: &[u8], want: &str, lang: Lang) -
         .map(|e| (&e.tree.root, e.start_byte, e.lang));
     for (root, by, lang) in std::iter::once((&tree.root, 0, lang)).chain(regions) {
         root.walk(&mut |n| {
-            let end = by
-                + if lang == Lang::Markdown {
-                    crate::inspect::md_unit_end(n).0
-                } else {
-                    n.end_byte
-                };
+            let end = by + crate::inspect::unit_end(lang, n, src.get(by..).unwrap_or_default()).0;
             let start = by + n.start_byte;
             if end <= src.len() && start <= end && hash_region(src, start, end) == want {
                 let br = ByteRange { start, end };

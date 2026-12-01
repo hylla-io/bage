@@ -68,7 +68,7 @@ pub enum Lang {
 }
 
 impl Lang {
-    /// Every language, in the Go implementation's declaration order.
+    /// Every language, in the order the enum declares them.
     pub const ALL: [Lang; 30] = [
         Lang::Go,
         Lang::TypeScript,
@@ -158,24 +158,26 @@ impl Lang {
             "Makefile" | "makefile" | "GNUmakefile" => return Lang::Makefile,
             "Rakefile" | "Gemfile" | "Podfile" | "Fastfile" | "Brewfile" | "Vagrantfile"
             | "config.ru" => return Lang::Ruby,
-            "Dockerfile" | "Containerfile" => return Lang::Dockerfile,
             ".zshrc" | ".zshenv" | ".zprofile" => return Lang::Zsh,
             "go.mod" => return Lang::GoMod,
             "justfile" | "Justfile" | ".justfile" => return Lang::Just,
             _ => {}
         }
-        if base.starts_with("Dockerfile.") || base.starts_with("Containerfile.") {
-            return Lang::Dockerfile;
-        }
         if is_requirements_file(path, &base) {
             return Lang::Requirements;
         }
-        let ext = match base.rfind('.') {
-            // i > 0 so dotfiles (".env") are text.
-            Some(i) if i > 0 => base[i..].to_ascii_lowercase(),
-            _ => String::new(),
-        };
-        match ext.as_str() {
+        let ext = extension(&base);
+        let by_ext = Lang::for_extension(&ext);
+        if by_ext == Lang::Text && is_dockerfile_name(&base, &ext) {
+            return Lang::Dockerfile;
+        }
+        by_ext
+    }
+
+    /// The language of a lowercase extension with its dot (`.rs`);
+    /// [`Lang::Text`] when none is registered.
+    fn for_extension(ext: &str) -> Lang {
+        match ext {
             ".go" => Lang::Go,
             ".ts" | ".mts" | ".cts" => Lang::TypeScript,
             ".tsx" => Lang::Tsx,
@@ -206,20 +208,84 @@ impl Lang {
             _ => Lang::Text,
         }
     }
+
+    /// [`Lang::for_path`], checked against the file's bytes where an
+    /// extension names several formats: a `.cfg` file is INI only when its
+    /// first line that is neither blank nor a comment opens a `[section]`
+    /// (HAProxy and GRUB configs do not), and a `.manifest` is XML only when
+    /// its first byte past a byte-order mark and white space is `<` (an
+    /// AppCache manifest is a list of lines). A file that does not fit is
+    /// [`Lang::Text`], so it never parses to a tree of errors.
+    pub fn for_file(path: &str, src: &[u8]) -> Lang {
+        let lang = Lang::for_path(path);
+        let base = Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let fits = match (lang, extension(&base).as_str()) {
+            (Lang::Ini, ".cfg") => opens_an_ini_section(src),
+            (Lang::Xml, ".manifest") => starts_with_a_tag(src),
+            _ => true,
+        };
+        if fits { lang } else { Lang::Text }
+    }
+}
+
+/// The lowercase extension of the file name `base`, with its dot; empty
+/// for none. A dotfile (".env") has none.
+fn extension(base: &str) -> String {
+    match base.rfind('.') {
+        Some(i) if i > 0 => base[i..].to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+/// Whether `base`, whose extension `ext` names no registered format, is a
+/// Dockerfile: `Dockerfile` or `Containerfile` in any case, alone or with a
+/// further extension (`Dockerfile.dev`). Docker's ignore list and a backup
+/// or editor copy (`.bak`, `.orig`, `.rej`, `.swp`, `.swo`, a trailing
+/// `~`) are not.
+fn is_dockerfile_name(base: &str, ext: &str) -> bool {
+    let lower = base.to_ascii_lowercase();
+    let named = ["dockerfile", "containerfile"]
+        .iter()
+        .any(|n| lower == *n || lower.strip_prefix(n).is_some_and(|r| r.starts_with('.')));
+    let skipped = matches!(
+        ext,
+        ".dockerignore" | ".bak" | ".orig" | ".rej" | ".swp" | ".swo"
+    ) || lower.ends_with('~');
+    named && !skipped
+}
+
+/// Whether the first line of `src` that is neither blank nor a comment
+/// (`;` or `#`) opens an INI `[section]`.
+fn opens_an_ini_section(src: &[u8]) -> bool {
+    src.split(|&b| b == b'\n')
+        .map(|line| line.trim_ascii())
+        .find(|line| !line.is_empty() && !line.starts_with(b";") && !line.starts_with(b"#"))
+        .is_some_and(|line| line.starts_with(b"["))
+}
+
+/// Whether `src`, past a UTF-8 byte-order mark and white space, starts with
+/// `<`.
+fn starts_with_a_tag(src: &[u8]) -> bool {
+    let src = src.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(src);
+    src.trim_ascii_start().starts_with(b"<")
 }
 
 /// Whether `path`, whose file name is `base`, is a pip requirements file:
 /// `requirements.txt`, `requirements-*.txt`, `requirements_*.txt`, or a
-/// `.txt` directly inside a folder named `requirements`. Any other `.txt` is
-/// prose.
+/// `.txt` directly inside a folder named `requirements`, all in any case.
+/// Any other `.txt` is prose.
 fn is_requirements_file(path: &str, base: &str) -> bool {
+    let base = base.to_ascii_lowercase();
     let Some(stem) = base.strip_suffix(".txt") else {
         return false;
     };
     let in_folder = Path::new(path)
         .parent()
         .and_then(Path::file_name)
-        .is_some_and(|dir| dir == "requirements");
+        .is_some_and(|dir| dir.eq_ignore_ascii_case("requirements"));
     stem == "requirements"
         || stem.starts_with("requirements-")
         || stem.starts_with("requirements_")
@@ -495,7 +561,9 @@ impl Adapter {
 /// style in plain CSS, and Astro's frontmatter, which is TypeScript. A
 /// script's `lang` attribute names its language (`ts` is TypeScript; none
 /// is JavaScript, and TypeScript in Astro). A script or style in any other
-/// language (`lang="coffee"`, `lang="scss"`) is parsed by nothing more.
+/// language (`lang="coffee"`, `lang="scss"`), and a script whose `type` is
+/// no JavaScript type (`application/ld+json`, a template), is parsed by
+/// nothing more.
 fn embedded_regions<'n>(lang: Lang, root: &'n Node, src: &[u8]) -> Vec<(Lang, &'n Node)> {
     let mut out = Vec::new();
     if !matches!(lang, Lang::Svelte | Lang::Vue | Lang::Astro) {
@@ -506,6 +574,7 @@ fn embedded_regions<'n>(lang: Lang, root: &'n Node, src: &[u8]) -> Vec<(Lang, &'
         for c in n.children.iter().rev() {
             let inner = match c.kind.as_str() {
                 "frontmatter" => Some(Lang::TypeScript),
+                "script_element" if !is_script_type(attribute(c, src, "type")) => None,
                 "script_element" => match attribute(c, src, "lang") {
                     Some("ts" | "typescript") => Some(Lang::TypeScript),
                     Some("tsx") => Some(Lang::Tsx),
@@ -533,6 +602,25 @@ fn embedded_regions<'n>(lang: Lang, root: &'n Node, src: &[u8]) -> Vec<(Lang, &'
     }
     out.sort_by_key(|(_, body)| body.start_byte);
     out
+}
+
+/// Whether a script's `type` attribute, when it has one, names JavaScript:
+/// a JavaScript MIME type, `module`, or empty, in any case.
+fn is_script_type(ty: Option<&str>) -> bool {
+    let Some(ty) = ty else { return true };
+    let ty = ty.trim().to_ascii_lowercase();
+    matches!(
+        ty.as_str(),
+        "" | "module"
+            | "text/javascript"
+            | "application/javascript"
+            | "text/ecmascript"
+            | "application/ecmascript"
+            | "application/x-javascript"
+            | "text/jsx"
+            | "text/typescript"
+            | "application/typescript"
+    )
 }
 
 /// The value of the attribute `name` on element `el`'s start tag.
@@ -917,6 +1005,9 @@ mod tests {
             ("requirements-dev.txt", "requirements"),
             ("requirements_test.txt", "requirements"),
             ("requirements/base.txt", "requirements"),
+            ("Requirements.txt", "requirements"),
+            ("requirements.TXT", "requirements"),
+            ("REQUIREMENTS-dev.txt", "requirements"),
             ("prompt.zsh", "zsh"),
             (".zshrc", "zsh"),
             ("home/.zshenv", "zsh"),
@@ -948,6 +1039,75 @@ mod tests {
         }
     }
 
+    /// A Dockerfile name with a further extension is a Dockerfile unless
+    /// that extension names a known format or a backup, or the file is
+    /// docker's ignore list. The base name matches in any case.
+    #[test]
+    fn a_known_extension_or_a_backup_wins_over_a_dockerfile_name() {
+        let cases: &[(&str, &str)] = &[
+            ("Dockerfile", "dockerfile"),
+            ("dockerfile", "dockerfile"),
+            ("containerfile", "dockerfile"),
+            ("Dockerfile.dev", "dockerfile"),
+            ("dockerfile.prod", "dockerfile"),
+            ("Containerfile.arm64", "dockerfile"),
+            ("Dockerfile.md", "markdown"),
+            ("Dockerfile.json", "json"),
+            ("Dockerfile.yaml", "yaml"),
+            ("Containerfile.toml", "toml"),
+            ("Dockerfile.sh", "bash"),
+            ("Dockerfile.dockerignore", "text"),
+            ("Dockerfile.bak", "text"),
+            ("Dockerfile.orig", "text"),
+            ("Dockerfile.rej", "text"),
+            ("Dockerfile.swp", "text"),
+            ("Dockerfile.dev.bak", "text"),
+            ("Dockerfile~", "text"),
+            ("Dockerfile.dev~", "text"),
+        ];
+        for (path, want) in cases {
+            assert_eq!(Lang::for_path(path).name(), *want, "{path}");
+        }
+    }
+
+    /// `.cfg` and `.manifest` name many formats. A `.cfg` is INI only
+    /// when its first line that is neither blank nor a comment opens a
+    /// section; a `.manifest` is XML only when it starts with `<`. Any
+    /// other such file is text, so it does not parse to a tree of errors.
+    #[test]
+    fn a_broad_extension_takes_its_grammar_only_when_the_content_fits() {
+        let haproxy = b"global\n    log 127.0.0.1 local0\n\nfrontend web\n    bind *:80\n";
+        let grub = b"set timeout=5\nmenuentry 'Linux' {\n  linux /vmlinuz\n}\n";
+        let cases: &[(&str, &[u8], &str)] = &[
+            ("haproxy.cfg", haproxy, "text"),
+            ("boot/grub/grub.cfg", grub, "text"),
+            ("setup.cfg", b"[metadata]\nname = bage\n", "ini"),
+            (
+                "pip.cfg",
+                b"; pip\n# settings\n\n[global]\ntimeout = 60\n",
+                "ini",
+            ),
+            ("empty.cfg", b"", "text"),
+            ("tox.ini", b"envlist = py3\n", "ini"),
+            (
+                "offline.manifest",
+                b"CACHE MANIFEST\n# v1\nindex.html\n",
+                "text",
+            ),
+            (
+                "app.manifest",
+                b"\xEF\xBB\xBF\n  <?xml version=\"1.0\"?>\n<a/>\n",
+                "xml",
+            ),
+            ("main.go", b"package main\n", "go"),
+        ];
+        for (path, src, want) in cases {
+            assert_eq!(Lang::for_file(path, src).name(), *want, "{path}");
+        }
+        let manifest = testdata("app.manifest");
+        assert_eq!(Lang::for_file("app.manifest", &manifest), Lang::Xml);
+    }
+
     #[test]
     fn light_language_testdata_parses_clean() {
         for name in [
@@ -971,11 +1131,14 @@ mod tests {
     }
 
     /// go.work shares go.mod's shape but adds `use`, which the go.mod
-    /// grammar does not know: a go.work file stays text.
+    /// grammar does not know: a go.work file stays text. The sample is kept
+    /// as `go.work.txt`, as the repository ignores every `go.work`.
     #[test]
     fn the_go_mod_grammar_misreads_go_work() {
         let gomod = Lang::from_name("gomod").expect("gomod is registered");
-        let tree = Adapter::new().parse(gomod, &testdata("go.work")).unwrap();
+        let tree = Adapter::new()
+            .parse(gomod, &testdata("go.work.txt"))
+            .unwrap();
         assert_ne!(defects(&tree.root), Vec::<String>::new());
     }
 
