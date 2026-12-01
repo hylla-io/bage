@@ -12,6 +12,8 @@ use std::path::Path;
 
 use tree_sitter as ts;
 
+mod just;
+
 /// Enumerates the source languages the parser may parse.
 ///
 /// There is no `Unknown` variant: an unset language is unrepresentable, and
@@ -48,8 +50,18 @@ pub enum Lang {
     Proto,
     /// reStructuredText.
     Rst,
+    /// A justfile, read by bage's own line-based parser: no grammar crate
+    /// fits this build.
+    Just,
+    /// A Svelte component: its scripts and styles are parsed again with
+    /// their own grammars.
+    Svelte,
+    /// A Vue single-file component.
+    Vue,
+    /// An Astro component or page.
+    Astro,
     /// The grammar-free text fallback: the whole file is one node (with line
-    /// children). It guarantees any file type (SCSS, .txt, Justfile, …)
+    /// children). It guarantees any file type (SCSS, .txt, …)
     /// round-trips losslessly and is byte-anchorable even with no registered
     /// grammar.
     Text,
@@ -57,7 +69,7 @@ pub enum Lang {
 
 impl Lang {
     /// Every language, in the Go implementation's declaration order.
-    pub const ALL: [Lang; 26] = [
+    pub const ALL: [Lang; 30] = [
         Lang::Go,
         Lang::TypeScript,
         Lang::Tsx,
@@ -83,6 +95,10 @@ impl Lang {
         Lang::GoMod,
         Lang::Proto,
         Lang::Rst,
+        Lang::Just,
+        Lang::Svelte,
+        Lang::Vue,
+        Lang::Astro,
         Lang::Text,
     ];
 
@@ -114,6 +130,10 @@ impl Lang {
             Lang::GoMod => "gomod",
             Lang::Proto => "proto",
             Lang::Rst => "rst",
+            Lang::Just => "just",
+            Lang::Svelte => "svelte",
+            Lang::Vue => "vue",
+            Lang::Astro => "astro",
             Lang::Text => "text",
         }
     }
@@ -141,8 +161,7 @@ impl Lang {
             "Dockerfile" | "Containerfile" => return Lang::Dockerfile,
             ".zshrc" | ".zshenv" | ".zprofile" => return Lang::Zsh,
             "go.mod" => return Lang::GoMod,
-            // No grammar binding exists for these; round-trip via text fallback.
-            "Justfile" | "justfile" => return Lang::Text,
+            "justfile" | "Justfile" | ".justfile" => return Lang::Just,
             _ => {}
         }
         if base.starts_with("Dockerfile.") || base.starts_with("Containerfile.") {
@@ -180,6 +199,10 @@ impl Lang {
             ".ps1" | ".psm1" | ".psd1" => Lang::PowerShell,
             ".proto" => Lang::Proto,
             ".rst" => Lang::Rst,
+            ".just" => Lang::Just,
+            ".svelte" => Lang::Svelte,
+            ".vue" => Lang::Vue,
+            ".astro" => Lang::Astro,
             _ => Lang::Text,
         }
     }
@@ -278,12 +301,30 @@ pub struct Tree {
     pub source: Vec<u8>,
     /// Engine-owned native tree, when one exists.
     native: Option<ts::Tree>,
+    /// The regions of a component file parsed with another grammar.
+    embedded: Vec<Embedded>,
+}
+
+/// A region of a component file (a script, a style, Astro's frontmatter)
+/// written in another language and parsed with that language's grammar, on
+/// its own bytes.
+#[derive(Debug)]
+pub(crate) struct Embedded {
+    /// The region's language.
+    pub(crate) lang: Lang,
+    /// Where the region starts in the whole file.
+    pub(crate) start_byte: usize,
+    /// The row and byte column of `start_byte` in the whole file.
+    pub(crate) start_point: Point,
+    /// The region parsed alone: its offsets count from `start_byte`.
+    pub(crate) tree: Tree,
 }
 
 impl Tree {
     /// Whether the tree carries an engine tree. `false` identifies the
-    /// grammar-free text fallback — the unambiguous discriminator (some real
-    /// grammars also use a "document" root, so root kind is not one).
+    /// grammar-free text fallback and a justfile, which bage's own parser
+    /// reads (some real grammars also use a "document" root, so root kind
+    /// tells none of them apart).
     pub fn has_native(&self) -> bool {
         self.native.is_some()
     }
@@ -294,6 +335,12 @@ impl Tree {
     /// declaration's name and which is its return type.
     pub(crate) fn native_root(&self) -> Option<ts::Node<'_>> {
         self.native.as_ref().map(ts::Tree::root_node)
+    }
+
+    /// The regions of a component file that were parsed with another
+    /// grammar; empty for every other file.
+    pub(crate) fn embedded(&self) -> &[Embedded] {
+        &self.embedded
     }
 }
 
@@ -360,7 +407,7 @@ impl Adapter {
     /// it polyglot. TypeScript and TSX both come from the
     /// tree-sitter-typescript crate via its two distinct language constants.
     pub fn new() -> Adapter {
-        let langs: [(Lang, ts::Language); 25] = [
+        let langs: [(Lang, ts::Language); 28] = [
             (Lang::Go, tree_sitter_go::LANGUAGE.into()),
             (
                 Lang::TypeScript,
@@ -392,6 +439,9 @@ impl Adapter {
             (Lang::GoMod, tree_sitter_gomod_orchard::LANGUAGE.into()),
             (Lang::Proto, tree_sitter_proto::LANGUAGE.into()),
             (Lang::Rst, tree_sitter_rst::LANGUAGE.into()),
+            (Lang::Svelte, tree_sitter_svelte_ng::LANGUAGE.into()),
+            (Lang::Vue, tree_sitter_vue_next::LANGUAGE.into()),
+            (Lang::Astro, tree_sitter_astro_next::LANGUAGE.into()),
         ];
         Adapter {
             langs: langs.into_iter().collect(),
@@ -414,6 +464,100 @@ impl Adapter {
         })?;
         Ok(p)
     }
+}
+
+impl Adapter {
+    /// Builds the [`Tree`] of a native parse of `src`. A component file's
+    /// embedded regions are parsed afresh with their own grammars; they are
+    /// small, so an edit reparses them whole.
+    fn finish(&self, lang: Lang, src: &[u8], tree: ts::Tree) -> Result<Tree, ParseError> {
+        let root = convert(tree.root_node());
+        let mut embedded = Vec::new();
+        for (inner, region) in embedded_regions(lang, &root, src) {
+            embedded.push(Embedded {
+                lang: inner,
+                start_byte: region.start_byte,
+                start_point: region.start_point,
+                tree: self.parse(inner, &src[region.start_byte..region.end_byte])?,
+            });
+        }
+        Ok(Tree {
+            root,
+            source: src.to_vec(),
+            native: Some(tree),
+            embedded,
+        })
+    }
+}
+
+/// The regions of a Svelte, Vue or Astro file that bage parses with another
+/// grammar, and that grammar: each script in JavaScript or TypeScript, each
+/// style in plain CSS, and Astro's frontmatter, which is TypeScript. A
+/// script's `lang` attribute names its language (`ts` is TypeScript; none
+/// is JavaScript, and TypeScript in Astro). A script or style in any other
+/// language (`lang="coffee"`, `lang="scss"`) is parsed by nothing more.
+fn embedded_regions<'n>(lang: Lang, root: &'n Node, src: &[u8]) -> Vec<(Lang, &'n Node)> {
+    let mut out = Vec::new();
+    if !matches!(lang, Lang::Svelte | Lang::Vue | Lang::Astro) {
+        return out;
+    }
+    let mut open = vec![root];
+    while let Some(n) = open.pop() {
+        for c in n.children.iter().rev() {
+            let inner = match c.kind.as_str() {
+                "frontmatter" => Some(Lang::TypeScript),
+                "script_element" => match attribute(c, src, "lang") {
+                    Some("ts" | "typescript") => Some(Lang::TypeScript),
+                    Some("tsx") => Some(Lang::Tsx),
+                    Some("js" | "javascript" | "jsx") => Some(Lang::JavaScript),
+                    None if lang == Lang::Astro => Some(Lang::TypeScript),
+                    None => Some(Lang::JavaScript),
+                    Some(_) => None,
+                },
+                "style_element" => {
+                    matches!(attribute(c, src, "lang"), None | Some("css")).then_some(Lang::Css)
+                }
+                _ => {
+                    open.push(c);
+                    continue;
+                }
+            };
+            let body = c
+                .children
+                .iter()
+                .find(|b| matches!(b.kind.as_str(), "raw_text" | "frontmatter_js_block"));
+            if let (Some(inner), Some(body)) = (inner, body) {
+                out.push((inner, body));
+            }
+        }
+    }
+    out.sort_by_key(|(_, body)| body.start_byte);
+    out
+}
+
+/// The value of the attribute `name` on element `el`'s start tag.
+fn attribute<'s>(el: &Node, src: &'s [u8], name: &str) -> Option<&'s str> {
+    let text = |n: &Node| std::str::from_utf8(&src[n.start_byte..n.end_byte]).ok();
+    let tag = el.children.iter().find(|c| c.kind == "start_tag")?;
+    tag.children
+        .iter()
+        .filter(|a| a.kind == "attribute")
+        .find(|a| {
+            a.children
+                .iter()
+                .any(|k| k.kind == "attribute_name" && text(k) == Some(name))
+        })
+        .and_then(|a| {
+            a.children.iter().find_map(|v| match v.kind.as_str() {
+                "attribute_value" => text(v),
+                "quoted_attribute_value" => v
+                    .children
+                    .iter()
+                    .find(|x| x.kind == "attribute_value")
+                    .and_then(text),
+                _ => None,
+            })
+        })
 }
 
 /// Every tree-sitter parse in the crate goes through here, so a test can count
@@ -450,16 +594,14 @@ pub(crate) mod parse_count {
 
 impl ParserPort for Adapter {
     fn parse(&self, lang: Lang, src: &[u8]) -> Result<Tree, ParseError> {
-        if lang == Lang::Text {
-            return Ok(text_tree(src));
+        match lang {
+            Lang::Text => return Ok(text_tree(src)),
+            Lang::Just => return Ok(just::parse(src)),
+            _ => {}
         }
         let mut p = self.new_parser(lang)?;
         let tree = native_parse(&mut p, src, None).ok_or(ParseError::NoTree { lang })?;
-        Ok(Tree {
-            root: convert(tree.root_node()),
-            source: src.to_vec(),
-            native: Some(tree),
-        })
+        self.finish(lang, src, tree)
     }
 
     fn parse_incremental(
@@ -469,20 +611,16 @@ impl ParserPort for Adapter {
         old: &mut Tree,
         edit: InputEdit,
     ) -> Result<Tree, ParseError> {
-        if lang == Lang::Text {
-            // No native tree to reuse; a fresh whole-file node is correct
-            // (just not incrementally optimized) for grammar-free text.
-            return Ok(text_tree(src));
+        // No native tree to reuse; a fresh parse is correct (just not
+        // incrementally optimized) for grammar-free text and a justfile.
+        if matches!(lang, Lang::Text | Lang::Just) {
+            return self.parse(lang, src);
         }
         let mut p = self.new_parser(lang)?;
         let old_ts = old.native.as_mut().ok_or(ParseError::NoNativeHandle)?;
         old_ts.edit(&to_ts_input_edit(edit));
         let tree = native_parse(&mut p, src, Some(old_ts)).ok_or(ParseError::NoTree { lang })?;
-        Ok(Tree {
-            root: convert(tree.root_node()),
-            source: src.to_vec(),
-            native: Some(tree),
-        })
+        self.finish(lang, src, tree)
     }
 
     fn changed_ranges(&self, old: &Tree, new: &Tree) -> Vec<ByteRange> {
@@ -522,6 +660,7 @@ fn text_tree(src: &[u8]) -> Tree {
         },
         source: src.to_vec(),
         native: None,
+        embedded: Vec::new(),
     }
 }
 
@@ -692,7 +831,6 @@ mod tests {
             ("README.md", Lang::Markdown),
             // Fallback-to-text cases: dotfiles, no extension, no grammar.
             (".env", Lang::Text),
-            ("Justfile", Lang::Text),
             ("notes.txt", Lang::Text),
             ("style.scss", Lang::Text),
             // A source language bage has no grammar for is an unknown file,
@@ -789,8 +927,16 @@ mod tests {
             ("go.mod", "gomod"),
             ("api/v1/user.proto", "proto"),
             ("docs/guide.rst", "rst"),
+            ("justfile", "just"),
+            ("Justfile", "just"),
+            ("tools/.justfile", "just"),
+            ("ci/deploy.just", "just"),
             // Near misses stay text.
             (".editorconfig", "text"),
+            ("justfile.bak", "text"),
+            ("src/lib/Counter.svelte", "svelte"),
+            ("src/components/Counter.vue", "vue"),
+            ("src/pages/index.astro", "astro"),
             ("notes.txt", "text"),
             ("requirements/sub/base.txt", "text"),
             ("requirements.lock", "text"),
@@ -892,6 +1038,7 @@ mod tests {
             (Lang::GoMod, b"module a\n\ngo 1.25\n"),
             (Lang::Proto, b"syntax = \"proto3\";\nmessage M {}\n"),
             (Lang::Rst, b"Title\n=====\n\nbody\n"),
+            (Lang::Just, b"build:\n    cargo build\n"),
         ];
         let a = Adapter::new();
         for (lang, src) in snippets {

@@ -5,9 +5,10 @@
 ### Source breaks
 
 - `parser::Lang` gains `Ruby`, `Dockerfile`, `Sql`, `Ini`, `Requirements`, `Zsh`,
-  `PowerShell`, `GoMod`, `Proto` and `Rst`. An exhaustive match needs their arms.
-  `Lang::ALL` holds 26 languages; `Lang::from_name` knows `ruby`, `dockerfile`, `sql`, `ini`,
-  `requirements`, `zsh`, `powershell`, `gomod`, `proto` and `rst`.
+  `PowerShell`, `GoMod`, `Proto`, `Rst`, `Just`, `Svelte`, `Vue` and `Astro`. An exhaustive
+  match needs their arms. `Lang::ALL` holds 30 languages; `Lang::from_name` knows `ruby`,
+  `dockerfile`, `sql`, `ini`, `requirements`, `zsh`, `powershell`, `gomod`, `proto`, `rst`,
+  `just`, `svelte`, `vue` and `astro`.
 
 ### Added
 
@@ -29,16 +30,33 @@
     path. `go.work` stays text: the grammar does not know its `use` directive.
   - Protocol Buffers (`.proto`): messages, enums, services and rpcs.
   - reStructuredText (`.rst`): section titles and directives.
+- Justfiles (`justfile`, `Justfile`, `.justfile`, `*.just`), read by bage's own line-based
+  parser: the only grammar crate needs another tree-sitter release. Blocks: each recipe, from
+  the comment and attribute lines directly above it to its last body line; each assignment
+  (a multi-line string or backtick included), alias, `set`, `import`, `mod` and `export`, each
+  named by its name (an import by its path). A justfile has no native tree: `Tree::has_native`
+  is false for it, and an edit reparses it whole.
+- Component files: Svelte (`.svelte`), Vue (`.vue`) and Astro (`.astro`). The outer grammar
+  gives the blocks at the top of the file (script, style, Vue template, Astro frontmatter, each
+  piece of markup) and every script and style inside markup. Each script is parsed again as
+  JavaScript or TypeScript by its `lang` attribute (`ts` is TypeScript, none is JavaScript;
+  Astro frontmatter and scripts are TypeScript), and each plain-CSS style as CSS. Their blocks
+  (functions, classes, rules) are listed after the outer block that holds them, at their bytes
+  in the whole file, so `bage show` lists them and `bage apply` edits them, region_hash and
+  relocation included. `parse_health` reports their defects too. A script or style in another
+  language (`lang="coffee"`, `lang="scss"`) stays one block.
 - More names map to grammars bage had: `.jsonc` and `.webmanifest` to JSON; `.cff` to YAML;
   `.plist`, `.svg`, `.wxs`, `.wxl`, `.manifest` and `.xsl` to XML; `.mdx` to Markdown.
 - Dependencies: `tree-sitter-containerfile`, `tree-sitter-sequel`, `tree-sitter-ini`,
   `tree-sitter-requirements`, `tree-sitter-zsh`, `tree-sitter-powershell`,
   `tree-sitter-gomod-orchard`, `tree-sitter-proto` and `tree-sitter-rst`, pinned exactly, and
-  `tree-sitter-ruby` from a git commit that fixes two heredoc faults in its scanner.
+  `tree-sitter-ruby` from a git commit that fixes two heredoc faults in its scanner;
+  `tree-sitter-svelte-ng`, `tree-sitter-vue-next` and `tree-sitter-astro-next`, pinned exactly.
 
 ### Behaviour
 
-- A Dockerfile, an `.mdx` file and the names above no longer parse as `line` blocks.
+- A Dockerfile, an `.mdx` file, a justfile, a component file and the names above no longer
+  parse as `line` blocks.
 - LSP languageIds are unchanged: `.rb` and the other new names still open as `plaintext`.
 
 ## 0.22.0 — batched definition and implementation queries

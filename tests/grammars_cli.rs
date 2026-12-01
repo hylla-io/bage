@@ -78,6 +78,44 @@ fn show_then_apply(name: &str, kind: &str, block: &str, from: &str, to: &str) {
 }
 
 #[test]
+fn just_recipe() {
+    show_then_apply("justfile", "recipe", "build", "echo done", "echo built");
+}
+
+#[test]
+fn svelte_script_function() {
+    show_then_apply(
+        "Counter.svelte",
+        "function_declaration",
+        "increment",
+        "count += 1;",
+        "count += 2;",
+    );
+}
+
+#[test]
+fn vue_script_function() {
+    show_then_apply(
+        "Counter.vue",
+        "function_declaration",
+        "increment",
+        "count.value += 1;",
+        "count.value += 2;",
+    );
+}
+
+#[test]
+fn astro_script_function() {
+    show_then_apply(
+        "page.astro",
+        "function_declaration",
+        "greet",
+        "'Hello!'",
+        "'Hi!'",
+    );
+}
+
+#[test]
 fn ruby_method() {
     show_then_apply("greeter.rb", "method", "greet", "Hello", "Hi");
 }

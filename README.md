@@ -172,7 +172,15 @@ inserts at `--at-byte`, `--append` (EOF), or `--before-line` / `--after-line`, s
 - **Light grammars** (blocks come from the grammar; no language-server work): Ruby, zsh,
   PowerShell, Dockerfile, SQL, INI, pip requirements, go.mod, Protocol Buffers,
   reStructuredText.
-- Every grammar above (25) parses and round-trips; Båge parses, outlines and edits each one.
+- **Component files** (Svelte `.svelte`, Vue `.vue`, Astro `.astro`): the outer grammar gives
+  the script, style, Vue template, Astro frontmatter and top-level markup blocks; each script
+  is parsed again as JavaScript or TypeScript (`lang="ts"`; Astro frontmatter and scripts are
+  TypeScript) and each plain-CSS style as CSS, and their blocks are listed inside, at their bytes
+  in the whole file. A style or script in another language (`lang="scss"`) stays one block.
+- Every grammar above (28) parses and round-trips; Båge parses, outlines and edits each one.
+- **Justfiles** (`justfile`, `Justfile`, `.justfile`, `*.just`) are read by Båge's own
+  line-based parser: recipes (with the comment and attribute lines above them), assignments,
+  aliases, settings, imports, modules and exports.
 - **Other names mapped to a grammar:** `.jsonc` and `.webmanifest` are JSON; `.cff` is YAML;
   `.plist`, `.svg`, `.wxs`, `.wxl`, `.manifest` and `.xsl` are XML; `.mdx` is Markdown.
 - **Outline names are verified** against each code language's own server.

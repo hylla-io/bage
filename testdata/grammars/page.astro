@@ -1,0 +1,32 @@
+---
+interface Props {
+  title: string;
+}
+
+const { title } = Astro.props;
+
+function shout(text: string): string {
+  return text.toUpperCase();
+}
+---
+
+<html lang="en">
+  <head>
+    <title>{title}</title>
+  </head>
+  <body>
+    <h1>{shout(title)}</h1>
+    <button id="hello">Say hello</button>
+    <script>
+      function greet(): void {
+        alert('Hello!');
+      }
+      document.getElementById('hello')?.addEventListener('click', greet);
+    </script>
+    <style>
+      h1 {
+        color: navy;
+      }
+    </style>
+  </body>
+</html>
