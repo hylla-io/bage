@@ -10,12 +10,16 @@
   (angle brackets dropped, nothing decoded), the `path` before the first `#` and the
   `fragment` after it, and its `kind`: `inline`, `reference`, `autolink` (URI or email) or
   `image`. A link or image by reference carries its `label` and the bytes of the first
-  definition that matches it (labels match in any case, white space folded); with no
-  definition it is listed unresolved, with no destination. Each `Code` is a code span or a
-  fenced code block, with its byte range, its text between the delimiters and the fence's
-  language. Each one names the heading whose section holds it, as the outline `Block` of that
-  heading (`None` before the first heading). A link inside code is no link. The Markdown
-  inline grammar gives no bare URL, so none is listed.
+  definition that matches it (labels match in any case, white space folded); a full
+  reference `[text][label]` with no definition is listed unresolved, with no destination,
+  and a shortcut or collapsed one (`[x]`, `[x][]`) with no definition is plain text, not
+  listed. Link text and labels drop the container prefix (`> `, a list indent) of each line
+  after the first. Each `Code` is a code span or a fenced code block, with its byte range,
+  its text between the delimiters and the fence's language. Each one names the heading (ATX
+  or setext) whose section holds it, as the outline `Block` of that heading (`None` before
+  the first heading; a heading inside a block quote or a list item opens no section). A link
+  inside code is no link. Not listed: indented code blocks, inline HTML such as
+  `<a href>`, link titles, bare URLs and GFM footnote references (`[^1]`).
 - `parser::ByteRange` is `Serialize` and `Deserialize`.
 
 ## 0.23.0 — light grammars and more names mapped (source breaks)

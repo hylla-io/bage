@@ -92,9 +92,13 @@ let spans = bage::markdown::extract_markdown_spans(&of)?; // Err(Usage) for a fi
 // spans.code[i]  = {kind: span|fenced, start_byte, end_byte, text, language, section}
 ```
 
-`section` is the outline `Block` of the heading whose section holds the link or code. A
-reference whose label no definition matches is listed with no destination and no
-definition. A link inside code is no link; the grammar gives no bare URL, so none is listed.
+`section` is the outline `Block` of the heading (ATX or setext) whose section holds the
+link or code. A full reference `[text][label]` whose label no definition matches is listed
+with no destination and no definition; a shortcut or collapsed reference (`[x]`, `[x][]`)
+with no definition is plain text and is not listed. A link inside code is no link.
+
+Not listed: indented code blocks, inline HTML such as `<a href="…">`, link titles, bare
+URLs (`https://…` outside angle brackets) and GFM footnote references (`[^1]`).
 
 The hash primitives a host mirrors for cross-system agreement are exported:
 `bage::normalize::normalize`, `bage::hashing::{raw_hash, norm_hash}`,

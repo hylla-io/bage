@@ -8,6 +8,14 @@
 //! inline content is parsed here with the Markdown inline grammar, over the
 //! file's own bytes, so every offset is a byte offset in the whole file.
 //! Nothing outside the file's bytes is read: no file system, no network.
+//!
+//! Not listed: indented code blocks (four spaces in), inline HTML such as
+//! `<a href="…">`, a link's title (`"Title"` after its destination), bare
+//! URLs (`https://…` outside angle brackets), GFM footnote references
+//! (`[^1]`), and a shortcut or collapsed reference (`[x]`, `[x][]`) that
+//! no definition matches, which CommonMark reads as plain text.
+
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use tree_sitter as ts;
@@ -31,7 +39,8 @@ pub enum LinkKind {
     /// `[text](destination)`.
     Inline,
     /// `[text][label]`, `[text][]` or `[text]`: the destination comes from
-    /// the definition `[label]: destination`.
+    /// the definition `[label]: destination`. `[text][]` and `[text]` are
+    /// links only when a definition matches.
     Reference,
     /// `<https://…>` or `<name@host>`.
     Autolink,
@@ -48,12 +57,14 @@ pub struct Link {
     pub start_byte: usize,
     /// Exclusive end byte of the whole link.
     pub end_byte: usize,
-    /// The link text as written, without its brackets; an image's alt text;
-    /// an autolink's address.
+    /// The link text as written, without its brackets and without the
+    /// container prefix (a quote's `>`, a list item's indent) of each line
+    /// after its first; an image's alt text; an autolink's address.
     pub text: String,
     /// The destination as written (no escape or percent decoding), without
-    /// the angle brackets that may enclose it. `None` only for a link by
-    /// reference whose label no definition in the file matches.
+    /// the angle brackets that may enclose it. `None` only for a full
+    /// reference (`[text][label]`) whose label no definition in the file
+    /// matches.
     pub destination: Option<String>,
     /// The destination before its first `#`; empty for a link to a
     /// fragment of the same file, and when there is no destination.
@@ -64,15 +75,19 @@ pub struct Link {
     /// The label and its definition, for a link or image by reference.
     pub reference: Option<Reference>,
     /// The outline block of the heading whose section holds the link, as
-    /// [`read_blocks`] lists it; `None` before the first heading.
+    /// [`read_blocks`] lists it; `None` before the first heading. A section
+    /// opens at an ATX or setext heading and runs to the next heading of the
+    /// same or a higher level; a heading inside a block quote or a list item
+    /// opens none.
     pub section: Option<Block>,
 }
 
 /// The reference part of a link or image by reference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reference {
-    /// The label as written, without its brackets. For `[text][]` and
-    /// `[text]` it is the link text.
+    /// The label as written, without its brackets and the container prefix
+    /// of each line after its first. For `[text][]` and `[text]` it is the
+    /// link text.
     pub label: String,
     /// The bytes of the first definition whose label matches (labels match
     /// in any case, with runs of white space as one space); `None` when no
@@ -116,9 +131,11 @@ pub struct Code {
 ///
 /// It reads the block tree `opened` was parsed into and parses each piece of
 /// inline content once more with the inline grammar; nothing else is read.
-/// A link inside code is no link. A link by reference whose label no
-/// definition matches is listed, unresolved. The Markdown inline grammar
-/// gives no bare URL (`https://…` outside angle brackets), so none is listed.
+/// A link inside code is no link. A full reference (`[text][label]`) whose
+/// label no definition matches is listed, unresolved; a shortcut or
+/// collapsed one is plain text and is not listed, nor is a footnote
+/// reference (`[^1]`). The module documentation names what else is not
+/// listed.
 ///
 /// # Errors
 ///
@@ -133,18 +150,29 @@ pub fn extract_markdown_spans(opened: &OpenedFile) -> Result<MarkdownSpans, Insp
         )));
     }
     let src = opened.tree.source.as_slice();
-    let headings: Vec<Block> = read_blocks(opened, false)
-        .into_iter()
-        .filter(|b| HEADING_KINDS.contains(&b.kind.as_str()))
-        .collect();
     let mut blocks = BlockWalk {
         src,
-        headings: &headings,
+        heading_starts: Vec::new(),
         inlines: Vec::new(),
-        definitions: Vec::new(),
+        definitions: HashMap::new(),
         code: Vec::new(),
     };
-    blocks.visit(&opened.tree.root, None);
+    blocks.visit(&opened.tree.root, false);
+    // The headings that open a section, as the outline lists them, in
+    // document order. A section runs to the next heading of the same or a
+    // higher level, and every heading between opens a deeper one, so the
+    // section of an item is the last of these that starts at or before it.
+    let headings: Vec<Block> = read_blocks(opened, false)
+        .into_iter()
+        .filter(|b| {
+            HEADING_KINDS.contains(&b.kind.as_str())
+                && blocks.heading_starts.binary_search(&b.start_byte).is_ok()
+        })
+        .collect();
+    let section = |at: usize| {
+        let after = headings.partition_point(|b| b.start_byte <= at);
+        after.checked_sub(1).map(|i| headings[i].clone())
+    };
 
     let failed = |source| InspectError::Parse {
         path: opened.path.clone(),
@@ -163,10 +191,11 @@ pub fn extract_markdown_spans(opened: &OpenedFile) -> Result<MarkdownSpans, Insp
     let mut inline = InlineWalk {
         src,
         definitions: &blocks.definitions,
+        kept: Vec::new(),
         links: Vec::new(),
         code: Vec::new(),
     };
-    for &(node, section) in &blocks.inlines {
+    for &node in &blocks.inlines {
         let ranges = inline_ranges(node);
         if ranges.is_empty() {
             continue;
@@ -178,27 +207,18 @@ pub fn extract_markdown_spans(opened: &OpenedFile) -> Result<MarkdownSpans, Insp
         };
         parser.set_included_ranges(&ranges).map_err(|_| no_tree())?;
         let tree = native_parse(&mut parser, src, None).ok_or_else(no_tree)?;
-        inline.visit(tree.root_node(), section);
+        inline.kept = ranges.iter().map(|r| (r.start_byte, r.end_byte)).collect();
+        inline.visit(tree.root_node());
     }
 
-    let section = |i: Option<usize>| i.map(|i| headings[i].clone());
-    let mut links: Vec<Link> = inline
-        .links
-        .into_iter()
-        .map(|(mut link, i)| {
-            link.section = section(i);
-            link
-        })
-        .collect();
-    let mut code: Vec<Code> = blocks
-        .code
-        .into_iter()
-        .chain(inline.code)
-        .map(|(mut code, i)| {
-            code.section = section(i);
-            code
-        })
-        .collect();
+    let mut links = inline.links;
+    for link in &mut links {
+        link.section = section(link.start_byte);
+    }
+    let mut code: Vec<Code> = blocks.code.into_iter().chain(inline.code).collect();
+    for c in &mut code {
+        c.section = section(c.start_byte);
+    }
     links.sort_by_key(|l| (l.start_byte, std::cmp::Reverse(l.end_byte)));
     code.sort_by_key(|c| c.start_byte);
     Ok(MarkdownSpans { links, code })
@@ -207,54 +227,54 @@ pub fn extract_markdown_spans(opened: &OpenedFile) -> Result<MarkdownSpans, Insp
 /// The outline kinds of a heading, which opens a section.
 const HEADING_KINDS: [&str; 2] = ["atx_heading", "setext_heading"];
 
+/// The block kinds that hold other blocks; a heading inside one opens no
+/// section of the document.
+const CONTAINER_KINDS: [&str; 2] = ["block_quote", "list_item"];
+
 /// A link definition, `[label]: destination`.
 struct Definition {
-    /// The label as [`label_key`] folds it.
-    key: String,
     destination: String,
     bytes: ByteRange,
 }
 
-/// What a walk of the block tree gathers: each piece of inline content, the
-/// link definitions and the fenced code blocks, each with the index in
-/// `headings` of the heading whose section holds it.
+/// What a walk of the block tree gathers: the start of each heading that
+/// opens a section, each piece of inline content, the link definitions by
+/// their folded label (the first one of each label) and the fenced code
+/// blocks.
 struct BlockWalk<'t> {
     src: &'t [u8],
-    headings: &'t [Block],
-    inlines: Vec<(&'t Node, Option<usize>)>,
-    definitions: Vec<Definition>,
-    code: Vec<(Code, Option<usize>)>,
+    heading_starts: Vec<usize>,
+    inlines: Vec<&'t Node>,
+    definitions: HashMap<String, Definition>,
+    code: Vec<Code>,
 }
 
 impl<'t> BlockWalk<'t> {
-    fn visit(&mut self, n: &'t Node, mut section: Option<usize>) {
+    fn visit(&mut self, n: &'t Node, contained: bool) {
         match n.kind.as_str() {
-            "section" => {
-                let heading = n.children.iter().find(|c| c.named);
-                if let Some(h) = heading.filter(|h| HEADING_KINDS.contains(&h.kind.as_str())) {
-                    section = self
-                        .headings
-                        .iter()
-                        .position(|b| b.start_byte == h.start_byte);
-                }
+            kind if HEADING_KINDS.contains(&kind) && !contained => {
+                self.heading_starts.push(n.start_byte);
             }
             // A table cell holds its inline content directly.
             "inline" | "pipe_table_cell" => {
-                self.inlines.push((n, section));
+                self.inlines.push(n);
                 return;
             }
             "fenced_code_block" => {
-                self.code.push((self.fenced(n), section));
+                self.code.push(self.fenced(n));
                 return;
             }
             "link_reference_definition" => {
-                self.definitions.extend(self.definition(n));
+                if let Some((key, definition)) = self.definition(n) {
+                    self.definitions.entry(key).or_insert(definition);
+                }
                 return;
             }
             _ => {}
         }
+        let contained = contained || CONTAINER_KINDS.contains(&n.kind.as_str());
         for c in &n.children {
-            self.visit(c, section);
+            self.visit(c, contained);
         }
     }
 
@@ -274,25 +294,64 @@ impl<'t> BlockWalk<'t> {
         }
     }
 
-    fn definition(&self, n: &Node) -> Option<Definition> {
+    /// The definition `n` is, keyed by its folded label; `None` for one
+    /// with no label, an empty one, or a footnote's (`[^x]`).
+    fn definition(&self, n: &Node) -> Option<(String, Definition)> {
         let child = |kind: &str| n.children.iter().find(|c| c.kind == kind);
         let label = child("link_label")?;
+        let mut cuts = Vec::new();
+        continuations(n, &mut cuts);
+        let label = text_without(self.src, label.start_byte, label.end_byte, &cuts);
+        let label = unwrap(&label, '[', ']');
+        if label.starts_with('^') {
+            return None;
+        }
+        let key = label_key(label);
+        if key.is_empty() {
+            return None;
+        }
         let destination = child("link_destination")
             .map(|d| text(self.src, d.start_byte, d.end_byte))
             .unwrap_or_default();
-        Some(Definition {
-            key: label_key(unwrap(
-                &text(self.src, label.start_byte, label.end_byte),
-                '[',
-                ']',
-            )),
-            destination: unwrap(&destination, '<', '>').to_string(),
-            bytes: ByteRange {
-                start: n.start_byte,
-                end: md_unit_end(n).0,
+        Some((
+            key,
+            Definition {
+                destination: unwrap(&destination, '<', '>').to_string(),
+                bytes: ByteRange {
+                    start: n.start_byte,
+                    end: md_unit_end(n).0,
+                },
             },
-        })
+        ))
     }
+}
+
+/// The byte ranges of every `block_continuation` under `n` (a container's
+/// line prefix), in document order.
+fn continuations(n: &Node, out: &mut Vec<(usize, usize)>) {
+    for c in &n.children {
+        if c.kind == "block_continuation" {
+            out.push((c.start_byte, c.end_byte));
+        } else {
+            continuations(c, out);
+        }
+    }
+}
+
+/// The bytes `start..end` of `src` as [`text`] reads them, without the
+/// sorted ranges `cuts`.
+fn text_without(src: &[u8], start: usize, end: usize, cuts: &[(usize, usize)]) -> String {
+    let mut kept = Vec::new();
+    let mut at = start;
+    for &(cut_start, cut_end) in cuts {
+        if cut_end <= at || cut_start >= end {
+            continue;
+        }
+        kept.push((at, cut_start.max(at)));
+        at = cut_end.min(end);
+    }
+    kept.push((at, end));
+    kept.into_iter().map(|(s, e)| text(src, s, e)).collect()
 }
 
 /// The byte ranges of one piece of inline content: its bytes without the
@@ -323,25 +382,27 @@ fn inline_ranges(n: &Node) -> Vec<ts::Range> {
     out
 }
 
-/// What the walks of the inline trees gather, each with the index of its
-/// section's heading.
+/// What the walks of the inline trees gather.
 struct InlineWalk<'t> {
     src: &'t [u8],
-    definitions: &'t [Definition],
-    links: Vec<(Link, Option<usize>)>,
-    code: Vec<(Code, Option<usize>)>,
+    definitions: &'t HashMap<String, Definition>,
+    /// The byte ranges of the inline content being walked: its bytes
+    /// without the container prefixes.
+    kept: Vec<(usize, usize)>,
+    links: Vec<Link>,
+    code: Vec<Code>,
 }
 
 impl InlineWalk<'_> {
-    fn visit(&mut self, root: ts::Node<'_>, section: Option<usize>) {
+    fn visit(&mut self, root: ts::Node<'_>) {
         let mut open = vec![root];
         while let Some(n) = open.pop() {
             if n.kind() == "code_span" {
-                self.code.push((self.code_span(n), section));
+                self.code.push(self.code_span(n));
                 continue;
             }
             if let Some(link) = self.link(n) {
-                self.links.push((link, section));
+                self.links.push(link);
             }
             let mut cursor = n.walk();
             let children: Vec<_> = n.children(&mut cursor).collect();
@@ -349,8 +410,16 @@ impl InlineWalk<'_> {
         }
     }
 
+    /// The bytes of `n` as text, without the container prefixes of the lines
+    /// after its first.
     fn text(&self, n: ts::Node<'_>) -> String {
-        text(self.src, n.start_byte(), n.end_byte())
+        let (start, end) = (n.start_byte(), n.end_byte());
+        let first = self.kept.partition_point(|&(_, e)| e <= start);
+        self.kept[first..]
+            .iter()
+            .take_while(|&&(s, _)| s < end)
+            .map(|&(s, e)| text(self.src, s.max(start), e.min(end)))
+            .collect()
     }
 
     fn code_span(&self, n: ts::Node<'_>) -> Code {
@@ -373,7 +442,9 @@ impl InlineWalk<'_> {
         }
     }
 
-    /// The link `n` is, or `None` when it is no link.
+    /// The link `n` is, or `None` when it is no link: a shortcut or
+    /// collapsed reference (`[x]`, `[x][]`) no definition matches is plain
+    /// text, and a footnote reference (`[^x]`) is never a link.
     fn link(&self, n: ts::Node<'_>) -> Option<Link> {
         let child = |kind: &str| {
             let mut cursor = n.walk();
@@ -390,7 +461,7 @@ impl InlineWalk<'_> {
             "full_reference_link" => (LinkKind::Reference, words("link_text"), by_label()),
             "collapsed_reference_link" | "shortcut_link" => {
                 let text = words("link_text");
-                (LinkKind::Reference, text.clone(), Target::Label(text))
+                (LinkKind::Reference, text.clone(), Target::Text(text))
             }
             "image" => {
                 let alt = words("image_description");
@@ -399,7 +470,7 @@ impl InlineWalk<'_> {
                 } else if child("link_label").is_some() {
                     by_label()
                 } else {
-                    Target::Label(alt.clone())
+                    Target::Text(alt.clone())
                 };
                 (LinkKind::Image, alt, target)
             }
@@ -415,19 +486,13 @@ impl InlineWalk<'_> {
         };
         let (destination, reference) = match target {
             Target::Destination(d) => (Some(d), None),
-            Target::Label(label) => {
-                let key = label_key(&label);
-                let found = self
-                    .definitions
-                    .iter()
-                    .find(|d| !key.is_empty() && d.key == key);
-                (
-                    found.map(|d| d.destination.clone()),
-                    Some(Reference {
-                        label,
-                        definition: found.map(|d| d.bytes),
-                    }),
-                )
+            Target::Label(label) => self.resolve(label),
+            // No footnote's label is a definition's, so a footnote
+            // reference never resolves.
+            Target::Text(label) => {
+                let resolved = self.resolve(label);
+                resolved.0.as_ref()?;
+                resolved
             }
         };
         let (path, fragment) = match destination.as_deref().map(|d| d.split_once('#')) {
@@ -447,6 +512,18 @@ impl InlineWalk<'_> {
             section: None,
         })
     }
+
+    /// The destination and the reference of a link by `label`.
+    fn resolve(&self, label: String) -> (Option<String>, Option<Reference>) {
+        let found = self.definitions.get(&label_key(&label));
+        (
+            found.map(|d| d.destination.clone()),
+            Some(Reference {
+                label,
+                definition: found.map(|d| d.bytes),
+            }),
+        )
+    }
 }
 
 /// The first child of `n` of `kind`.
@@ -454,11 +531,16 @@ fn child<'n>(n: &'n Node, kind: &str) -> Option<&'n Node> {
     n.children.iter().find(|c| c.kind == kind)
 }
 
-/// Where a link points: a destination written in it, or a label a
-/// definition resolves.
+/// Where a link points.
 enum Target {
+    /// A destination written in the link.
     Destination(String),
+    /// The label of a full reference: listed even when no definition
+    /// resolves it.
     Label(String),
+    /// The text of a shortcut or collapsed reference, its label too: a link
+    /// only when a definition resolves it.
+    Text(String),
 }
 
 /// The bytes `start..end` of `src` as text, invalid UTF-8 replaced; empty
@@ -588,7 +670,6 @@ Jump [here](#local).\n\
             (Reference, ", ", "[Ref][]", "Ref", Some("target.md#part"), "target.md", Some("part"), Some("Ref"), Some(def_ref), guide),
             (Reference, "and ", "[ref]", "ref", Some("target.md#part"), "target.md", Some("part"), Some("ref"), Some(def_ref), guide),
             (Reference, "Also ", "[missing][nope]", "missing", None, "", None, Some("nope"), None, guide),
-            (Reference, "and ", "[ghost]", "ghost", None, "", None, Some("ghost"), None, guide),
             (Autolink, "Visit ", "<https://example.com/x#top>", "https://example.com/x#top", Some("https://example.com/x#top"), "https://example.com/x", Some("top"), None, None, guide),
             (Autolink, "or ", "<me@example.com>", "me@example.com", Some("me@example.com"), "me@example.com", None, None, None, guide),
             (Inline, "and ", "[`code`](code.md)", "`code`", Some("code.md"), "code.md", None, None, None, guide),
@@ -675,9 +756,15 @@ Jump [here](#local).\n\
         assert_eq!(got.code[3].language.as_deref(), Some("md"));
     }
 
+    /// Under CommonMark a shortcut or collapsed reference with no definition
+    /// is plain text, so only full references are listed unresolved; a GFM
+    /// footnote reference is never a link, even with its definition.
     #[test]
-    fn a_reference_with_no_definition_is_listed_unresolved() {
-        let src = "[a][x] and [y][] and [z] and ![w][v]\n";
+    fn only_a_full_reference_with_no_definition_is_listed_unresolved() {
+        let src = "[a][x] and [y][] and [z] and ![w][v] and ![u] and ![t][]\n\
+arr[0] and [1] and [^1] and [^2][] and [n][^1]\n\
+\n\
+[^1]: a footnote\n";
         let got = spans("doc.md", src.as_bytes());
         let listed: Vec<(LinkKind, &str, &str, Option<&str>)> = got
             .links
@@ -697,9 +784,8 @@ Jump [here](#local).\n\
             listed,
             [
                 (LinkKind::Reference, "a", "x", None),
-                (LinkKind::Reference, "y", "y", None),
-                (LinkKind::Reference, "z", "z", None),
                 (LinkKind::Image, "w", "v", None),
+                (LinkKind::Reference, "n", "^1", None),
             ]
         );
     }
@@ -786,17 +872,10 @@ Jump [here](#local).\n\
         assert_eq!(read(crlf.as_bytes()), read(DOC.as_bytes()), "crlf");
         assert_eq!(
             read(&cases[1].1),
-            [
-                seen(LinkKind::Inline, "a", Some("b.md"), None),
-                seen(LinkKind::Reference, "d", None, Some("d")),
-            ],
+            [seen(LinkKind::Inline, "a", Some("b.md"), None),],
             "tabs"
         );
-        assert_eq!(
-            read(&cases[2].1),
-            [seen(LinkKind::Reference, "foo", None, Some("foo"))],
-            "unclosed"
-        );
+        assert_eq!(read(&cases[2].1), [], "unclosed");
         assert_eq!(spans("doc.md", b""), MarkdownSpans::default(), "empty");
         let multibyte = spans("doc.md", &cases[5].1);
         assert_eq!(multibyte.links[0].fragment.as_deref(), Some("ü"));
@@ -805,5 +884,157 @@ Jump [here](#local).\n\
             Some("x.md"),
             "a label matches in any case"
         );
+    }
+    /// One link as a row: kind, text, destination, label, and the first
+    /// line of its section's heading. Each section must be the very block
+    /// the outline lists for that heading.
+    type Brief = (
+        LinkKind,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+
+    fn brief(src: &str) -> Vec<Brief> {
+        let opened = open_bytes(&Adapter::new(), "doc.md", src.as_bytes()).unwrap();
+        let outline = read_blocks(&opened, false);
+        extract_markdown_spans(&opened)
+            .unwrap()
+            .links
+            .into_iter()
+            .map(|l| {
+                let heading = l.section.map(|b| {
+                    assert!(outline.contains(&b), "{b:?} is no outline block");
+                    src[b.start_byte..b.end_byte]
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .to_string()
+                });
+                (
+                    l.kind,
+                    l.text,
+                    l.destination,
+                    l.reference.map(|r| r.label),
+                    heading,
+                )
+            })
+            .collect()
+    }
+
+    fn row(
+        kind: LinkKind,
+        text: &str,
+        dest: Option<&str>,
+        label: Option<&str>,
+        heading: Option<&str>,
+    ) -> Brief {
+        (
+            kind,
+            text.into(),
+            dest.map(Into::into),
+            label.map(Into::into),
+            heading.map(Into::into),
+        )
+    }
+
+    /// A setext heading opens a section as an ATX heading does, with its
+    /// level: a later heading of the same or a higher level closes it.
+    #[test]
+    fn a_setext_heading_opens_its_own_section() {
+        use LinkKind::*;
+        let cases: &[(&str, &str, Vec<Brief>)] = &[
+            (
+                "a file that opens with a setext heading",
+                "Lead\n====\n\n[x](x.md)\n\n# Next\n\n[y](y.md)\n",
+                vec![
+                    row(Inline, "x", Some("x.md"), None, Some("Lead")),
+                    row(Inline, "y", Some("y.md"), None, Some("# Next")),
+                ],
+            ),
+            (
+                "setext and ATX headings mixed",
+                "# Top\n\n[a](a.md)\n\nTitle\n===\n\n[b](b.md)\n\nSub\n---\n\n[c](c.md)\n\n## Deep\n\n[d](d.md)\n\nBack\n---\n\n[e](e.md)\n",
+                vec![
+                    row(Inline, "a", Some("a.md"), None, Some("# Top")),
+                    row(Inline, "b", Some("b.md"), None, Some("Title")),
+                    row(Inline, "c", Some("c.md"), None, Some("Sub")),
+                    row(Inline, "d", Some("d.md"), None, Some("## Deep")),
+                    row(Inline, "e", Some("e.md"), None, Some("Back")),
+                ],
+            ),
+            (
+                "a link in a heading's own text",
+                "[p](p.md)\n\n# See [h](h.md)\n\n[s](s.md) title\n---\n",
+                vec![
+                    row(Inline, "p", Some("p.md"), None, None),
+                    row(Inline, "h", Some("h.md"), None, Some("# See [h](h.md)")),
+                    row(Inline, "s", Some("s.md"), None, Some("[s](s.md) title")),
+                ],
+            ),
+        ];
+        for (name, src, want) in cases {
+            assert_eq!(&brief(src), want, "{name}");
+        }
+    }
+
+    /// Text and labels that run over lines lose the container prefix of each
+    /// line after the first, so a label matches its definition.
+    #[test]
+    fn text_and_labels_over_lines_in_containers_drop_the_line_prefixes() {
+        use LinkKind::*;
+        let cases: &[(&str, &str, Vec<Brief>)] = &[
+            (
+                "a block quote with its definition inside",
+                "> See [a long\n> text][Some\n> Ref] and [two\n> lines](t.md).\n>\n> [some ref]: r.md\n",
+                vec![
+                    row(
+                        Reference,
+                        "a long\ntext",
+                        Some("r.md"),
+                        Some("Some\nRef"),
+                        None,
+                    ),
+                    row(Inline, "two\nlines", Some("t.md"), None, None),
+                ],
+            ),
+            (
+                "a definition label over lines in a block quote",
+                "> [two\n> words]: w.md\n\n[Two words]\n",
+                vec![row(
+                    Reference,
+                    "Two words",
+                    Some("w.md"),
+                    Some("Two words"),
+                    None,
+                )],
+            ),
+            (
+                "a nested list",
+                "- item\n  - nested [multi\n    line](n.md) and [Q\n    ref]\n\n[q ref]: q.md\n",
+                vec![
+                    row(Inline, "multi\nline", Some("n.md"), None, None),
+                    row(Reference, "Q\nref", Some("q.md"), Some("Q\nref"), None),
+                ],
+            ),
+            (
+                "an image inside a link",
+                "# Badges\n\n[![badge](b.svg)](https://ci.example)\n",
+                vec![
+                    row(
+                        Inline,
+                        "![badge](b.svg)",
+                        Some("https://ci.example"),
+                        None,
+                        Some("# Badges"),
+                    ),
+                    row(Image, "badge", Some("b.svg"), None, Some("# Badges")),
+                ],
+            ),
+        ];
+        for (name, src, want) in cases {
+            assert_eq!(&brief(src), want, "{name}");
+        }
     }
 }
