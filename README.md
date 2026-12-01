@@ -169,7 +169,12 @@ inserts at `--at-byte`, `--append` (EOF), or `--before-line` / `--after-line`, s
 - **Code grammars:** Go, TypeScript, TSX, JavaScript, Python, Rust — Hylla's MVP code
   languages.
 - **Data and document grammars:** JSON, HTML, CSS, YAML, TOML, XML, Makefile, Bash, Markdown.
-- Every grammar above (15) parses and round-trips; Båge parses, outlines and edits each one.
+- **Light grammars** (blocks come from the grammar; no language-server work): Ruby, zsh,
+  PowerShell, Dockerfile, SQL, INI, pip requirements, go.mod, Protocol Buffers,
+  reStructuredText.
+- Every grammar above (25) parses and round-trips; Båge parses, outlines and edits each one.
+- **Other names mapped to a grammar:** `.jsonc` and `.webmanifest` are JSON; `.cff` is YAML;
+  `.plist`, `.svg`, `.wxs`, `.wxl`, `.manifest` and `.xsl` are XML; `.mdx` is Markdown.
 - **Outline names are verified** against each code language's own server.
 - **Outline names** come from the grammar's own fields (`name`), never from a return or field
   type. A Python decorated definition takes the name of what it decorates. A TypeScript/JavaScript member key
@@ -181,8 +186,8 @@ inserts at `--at-byte`, `--append` (EOF), or `--before-line` / `--after-line`, s
   interface or enum body is unnamed. These
   rules apply to a clean parse: a block whose top-level item holds a parse ERROR, or whose whole
   file parses to an ERROR root, keeps exactly its v0.11.0 name. Full rule: SPEC §9.4.
-- **Text fallback (lossless, no grammar):** MDX, SCSS, Dockerfile, `.txt`, dotfiles, and any
-  file whose language has no grammar here (C, C++, C#, Java and Ruby sources included): the
+- **Text fallback (lossless, no grammar):** SCSS, `.txt`, dotfiles, and any
+  file whose language has no grammar here (C, C++, C# and Java sources included): the
   file is one `document` of `line` blocks, and `Lang::for_path` returns `Lang::Text`.
 - **LSP rename:** UTF-16-aware client driving any stdio language server. gopls and
   rust-analyzer do full cross-file rename natively, and pyright across files because the

@@ -1,0 +1,8 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "bage"
+authors:
+  - family-names: "Doe"
+    given-names: "Jane"
+version: 0.23.0
+date-released: 2026-12-01

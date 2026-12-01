@@ -395,20 +395,47 @@ fn data_decl_kinds(lang: Lang) -> Option<&'static [&'static str]> {
         Lang::Xml | Lang::Html => &["element"],
         Lang::Css => &["rule_set"],
         Lang::Markdown => MD_BLOCK_KINDS,
+        Lang::Ini => &["section"],
+        Lang::Requirements => &["requirement"],
+        Lang::Sql => &["statement"],
+        Lang::Proto => &["message", "enum", "service", "rpc"],
+        Lang::Rst => &["section", "directive"],
+        Lang::PowerShell => &[
+            "function_statement",
+            "class_statement",
+            "class_method_definition",
+            "class_property_definition",
+            "enum_statement",
+            "enum_member",
+        ],
         _ => return None,
     })
 }
 
 /// Whether a named node of `kind` at `depth` (0 = direct child of the root)
 /// belongs in `lang`'s outline. Data-format grammars use their fixed
-/// per-language kind set; every other grammar keeps the exact
-/// substring-based [`is_decl_kind`] behavior.
+/// per-language kind set; a Dockerfile lists every instruction and go.mod
+/// every directive and requirement line; Ruby lists its classes, modules and
+/// methods and zsh its functions, as the substring rule would also take a
+/// symbol (`simple_symbol`), a superclass, a `case` arm or a variable name;
+/// every other grammar keeps the exact substring-based [`is_decl_kind`]
+/// behavior.
 fn is_outline_kind(lang: Lang, kind: &str, depth: usize) -> bool {
-    match data_decl_kinds(lang) {
-        Some(kinds) => {
-            kinds.contains(&kind) || (lang == Lang::Toml && kind == "pair" && depth == 0)
+    match (lang, data_decl_kinds(lang)) {
+        (_, Some(kinds)) => {
+            let top_pair = matches!((lang, kind), (Lang::Toml, "pair") | (Lang::Ini, "setting"));
+            kinds.contains(&kind) || (top_pair && depth == 0)
         }
-        None => is_decl_kind(kind),
+        (Lang::Dockerfile, None) => kind.ends_with("_instruction"),
+        (Lang::GoMod, None) => ["_directive", "_single", "_multi", "_spec"]
+            .iter()
+            .any(|end| kind.ends_with(end)),
+        (Lang::Ruby, None) => matches!(
+            kind,
+            "class" | "module" | "method" | "singleton_method" | "singleton_class"
+        ),
+        (Lang::Zsh, None) => kind == "function_definition",
+        (_, None) => is_decl_kind(kind),
     }
 }
 
@@ -456,6 +483,14 @@ fn symbol_name(
         ),
         // A Markdown block has no declared name.
         Lang::Markdown => (String::new(), None),
+        Lang::Dockerfile
+        | Lang::Sql
+        | Lang::Ini
+        | Lang::Requirements
+        | Lang::PowerShell
+        | Lang::GoMod
+        | Lang::Proto
+        | Lang::Rst => light_name(lang, n, src),
         _ => match tn {
             None => (decl_name(n, src), decl_name_node(n, src).map(at)),
             Some(_) if is_body_kind(&n.kind) => (String::new(), None),
@@ -473,6 +508,83 @@ fn symbol_name(
     };
     let range = range.filter(|_| !name.is_empty());
     (name, range)
+}
+
+/// The name of a block in a grammar named by a child of a fixed kind: a
+/// Dockerfile stage's alias (`FROM … AS build`), an INI section's title or
+/// a setting's key, a requirement's package, a PowerShell function, class or
+/// member name, a go.mod directive's first value (a require or replace line
+/// names itself; a block of them is unnamed), a protobuf name, an RST
+/// section's title or a directive's type. Empty when the block has none.
+fn light_name(lang: Lang, n: &Node, src: &[u8]) -> (String, Option<ByteRange>) {
+    let child = |kinds: &[&str]| n.children.iter().find(|c| kinds.contains(&c.kind.as_str()));
+    let found = match (lang, n.kind.as_str()) {
+        (Lang::Dockerfile, _) => child(&["image_alias"]),
+        (Lang::Sql, _) => return sql_statement_name(n, src),
+        (Lang::Ini, "section") => child(&["section_name"])
+            .and_then(|title| title.children.iter().find(|c| c.kind == "text")),
+        (Lang::Ini, _) => child(&["setting_name"]),
+        (Lang::Requirements, _) => child(&["package"]),
+        (Lang::PowerShell, "class_property_definition") => {
+            // A property is declared as `$Name`; its name is `Name`.
+            let Some(var) = child(&["variable"]) else {
+                return (String::new(), None);
+            };
+            let start = var.start_byte + usize::from(src.get(var.start_byte) == Some(&b'$'));
+            let range = ByteRange {
+                start,
+                end: var.end_byte,
+            };
+            return (slice_text(src, start, var.end_byte), Some(range));
+        }
+        (Lang::PowerShell, _) => child(&["function_name", "simple_name"]),
+        (Lang::GoMod, _) => n
+            .children
+            .iter()
+            .find(|c| c.named)
+            .filter(|c| !c.kind.ends_with("_spec")),
+        (Lang::Proto, _) => child(&["message_name", "enum_name", "service_name", "rpc_name"]),
+        (Lang::Rst, "section") => child(&["title"]),
+        (Lang::Rst, _) => child(&["type"]),
+        _ => None,
+    };
+    node_name(found, src)
+}
+
+/// A SQL statement's name: the object it creates, changes or writes (the
+/// table of `CREATE TABLE users` or `INSERT INTO users`), else its leading
+/// keywords as written (`SELECT`).
+fn sql_statement_name(n: &Node, src: &[u8]) -> (String, Option<ByteRange>) {
+    let head = match n.children.iter().find(|c| c.named) {
+        Some(c) if !c.kind.starts_with("keyword_") => c,
+        _ => n,
+    };
+    if let Some(object) = head.children.iter().find(|c| c.kind == "object_reference") {
+        return node_name(Some(object), src);
+    }
+    let words: Vec<&Node> = head
+        .children
+        .iter()
+        .take_while(|c| c.kind.starts_with("keyword_"))
+        .collect();
+    match words.as_slice() {
+        [one] => node_name(Some(one), src),
+        _ => {
+            let text: Vec<String> = words.iter().map(|w| node_text(w, src)).collect();
+            (text.join(" "), None)
+        }
+    }
+}
+
+/// The text of `c` and its bytes; empty when there is no `c`.
+fn node_name(c: Option<&Node>, src: &[u8]) -> (String, Option<ByteRange>) {
+    c.map_or((String::new(), None), |c| {
+        let range = ByteRange {
+            start: c.start_byte,
+            end: c.end_byte,
+        };
+        (node_text(c, src), Some(range))
+    })
 }
 
 /// Whether a code node kind is the member body of a class, interface or
@@ -1445,6 +1557,182 @@ mod tests {
         let p = dir.path().join(name);
         std::fs::write(&p, content).unwrap();
         p.to_string_lossy().into_owned()
+    }
+
+    /// The outline of a file under `testdata/grammars`, as (kind, name,
+    /// start byte, end byte).
+    fn grammar_outline(name: &str) -> Vec<(String, String, usize, usize)> {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/grammars/");
+        let opened = open_file(&format!("{path}{name}")).unwrap();
+        outline(&opened.tree, opened.lang)
+            .into_iter()
+            .map(|s| (s.kind, s.name, s.start_byte, s.end_byte))
+            .collect()
+    }
+
+    /// `want` as owned rows, to compare with [`grammar_outline`].
+    fn rows(want: &[(&str, &str, usize, usize)]) -> Vec<(String, String, usize, usize)> {
+        want.iter()
+            .map(|&(k, n, s, e)| (k.to_string(), n.to_string(), s, e))
+            .collect()
+    }
+
+    /// A Ruby module, class and its methods, named by the grammar's `name`
+    /// field. A superclass and a class variable are no blocks.
+    #[test]
+    fn ruby_lists_modules_classes_and_methods() {
+        assert_eq!(
+            grammar_outline("greeter.rb"),
+            rows(&[
+                ("module", "Greetings", 13, 228),
+                ("class", "Greeter", 32, 224),
+                ("method", "initialize", 74, 121),
+                ("singleton_method", "build", 127, 171),
+                ("method", "greet", 177, 218),
+            ])
+        );
+    }
+
+    /// A Podfile is a list of top-level calls: Ruby declares nothing in it,
+    /// so its outline is empty and an agent edits it by lines.
+    #[test]
+    fn a_flat_podfile_has_no_blocks() {
+        assert_eq!(grammar_outline("Podfile"), rows(&[]));
+    }
+
+    /// Each Dockerfile instruction is a block; a `FROM … AS name` is named by
+    /// its stage name.
+    #[test]
+    fn dockerfile_lists_each_instruction_and_names_a_stage_by_its_alias() {
+        assert_eq!(
+            grammar_outline("Dockerfile"),
+            rows(&[
+                ("from_instruction", "build", 29, 52),
+                ("workdir_instruction", "", 53, 65),
+                ("copy_instruction", "", 66, 74),
+                ("run_instruction", "", 75, 100),
+                ("from_instruction", "", 102, 127),
+                ("copy_instruction", "", 128, 188),
+                ("entrypoint_instruction", "", 189, 207),
+            ])
+        );
+    }
+
+    /// Each SQL statement is a block: one that names a table is named by it,
+    /// any other by its first words.
+    #[test]
+    fn sql_lists_each_statement_named_by_its_object_or_first_words() {
+        assert_eq!(
+            grammar_outline("schema.sql"),
+            rows(&[
+                ("statement", "users", 26, 95),
+                ("statement", "users", 98, 144),
+                ("statement", "SELECT", 147, 186),
+            ])
+        );
+    }
+
+    /// An INI section, settings and all, is a block named by its title; a
+    /// setting before the first section is a block of its own.
+    #[test]
+    fn ini_lists_sections_and_top_level_settings() {
+        assert_eq!(
+            grammar_outline("config.ini"),
+            rows(&[
+                ("setting", "root", 14, 26),
+                ("section", "server", 27, 65),
+                ("section", "database", 66, 108),
+            ])
+        );
+    }
+
+    /// One block per requirement line, named by its package.
+    #[test]
+    fn requirements_lists_one_block_per_requirement() {
+        assert_eq!(
+            grammar_outline("requirements.txt"),
+            rows(&[
+                ("requirement", "requests", 24, 40),
+                ("requirement", "numpy", 41, 55),
+                ("requirement", "pyyaml", 56, 104),
+            ])
+        );
+    }
+
+    /// A zsh function in either form is a block named by the function; a
+    /// `case` arm and a variable are not blocks.
+    #[test]
+    fn zsh_lists_functions_in_both_forms() {
+        assert_eq!(
+            grammar_outline("functions.zsh"),
+            rows(&[
+                ("function_definition", "greet", 11, 41),
+                ("function_definition", "cdl", 43, 75),
+            ])
+        );
+    }
+
+    /// A PowerShell function, class and class member, each named by its
+    /// own name.
+    #[test]
+    fn powershell_lists_functions_classes_and_members() {
+        assert_eq!(
+            grammar_outline("tools.ps1"),
+            rows(&[
+                ("function_statement", "Get-Greeting", 9, 78),
+                ("class_statement", "Counter", 80, 170),
+                ("class_property_definition", "Count", 100, 115),
+                ("class_method_definition", "Increment", 120, 168),
+            ])
+        );
+    }
+
+    /// go.mod directives are blocks, and so is each line of a
+    /// `require (…)` or `replace` block, named by its module path. The
+    /// grammar gives most directives the line breaks after them.
+    #[test]
+    fn go_mod_lists_directives_and_one_block_per_requirement() {
+        assert_eq!(
+            grammar_outline("go.mod"),
+            rows(&[
+                ("module_directive", "example.com/app", 0, 22),
+                ("go_directive", "1.25.0", 24, 35),
+                ("require_directive_multi", "", 35, 112),
+                ("require_spec", "github.com/stretchr/testify", 46, 82),
+                ("require_spec", "golang.org/x/sync", 83, 109),
+                ("replace_directive_single", "", 112, 146),
+                ("replace_spec", "example.com/old", 120, 146),
+            ])
+        );
+    }
+
+    /// A protobuf message, enum, service and rpc, each named by its name.
+    #[test]
+    fn proto_lists_messages_enums_services_and_rpcs() {
+        assert_eq!(
+            grammar_outline("api.proto"),
+            rows(&[
+                ("message", "User", 41, 93),
+                ("enum", "Role", 95, 150),
+                ("service", "Users", 152, 205),
+                ("rpc", "GetUser", 170, 203),
+            ])
+        );
+    }
+
+    /// An RST section title and a directive are blocks: a title is named by
+    /// its text, a directive by its type.
+    #[test]
+    fn rst_lists_section_titles_and_directives() {
+        assert_eq!(
+            grammar_outline("guide.rst"),
+            rows(&[
+                ("section", "Guide", 0, 11),
+                ("directive", "note", 25, 51),
+                ("section", "Install", 53, 68),
+                ("directive", "code-block", 70, 111),
+            ])
+        );
     }
 
     #[test]

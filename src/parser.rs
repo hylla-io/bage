@@ -34,16 +34,30 @@ pub enum Lang {
     Makefile,
     Bash,
     Markdown,
+    Ruby,
+    Dockerfile,
+    Sql,
+    Ini,
+    /// A pip requirements file.
+    Requirements,
+    Zsh,
+    PowerShell,
+    /// A Go module file, `go.mod`.
+    GoMod,
+    /// Protocol Buffers.
+    Proto,
+    /// reStructuredText.
+    Rst,
     /// The grammar-free text fallback: the whole file is one node (with line
-    /// children). It guarantees any file type (MDX, Dockerfile, SCSS, .txt,
-    /// …) round-trips losslessly and is byte-anchorable even with no
-    /// registered grammar.
+    /// children). It guarantees any file type (SCSS, .txt, Justfile, …)
+    /// round-trips losslessly and is byte-anchorable even with no registered
+    /// grammar.
     Text,
 }
 
 impl Lang {
     /// Every language, in the Go implementation's declaration order.
-    pub const ALL: [Lang; 16] = [
+    pub const ALL: [Lang; 26] = [
         Lang::Go,
         Lang::TypeScript,
         Lang::Tsx,
@@ -59,6 +73,16 @@ impl Lang {
         Lang::Makefile,
         Lang::Bash,
         Lang::Markdown,
+        Lang::Ruby,
+        Lang::Dockerfile,
+        Lang::Sql,
+        Lang::Ini,
+        Lang::Requirements,
+        Lang::Zsh,
+        Lang::PowerShell,
+        Lang::GoMod,
+        Lang::Proto,
+        Lang::Rst,
         Lang::Text,
     ];
 
@@ -80,6 +104,16 @@ impl Lang {
             Lang::Makefile => "makefile",
             Lang::Bash => "bash",
             Lang::Markdown => "markdown",
+            Lang::Ruby => "ruby",
+            Lang::Dockerfile => "dockerfile",
+            Lang::Sql => "sql",
+            Lang::Ini => "ini",
+            Lang::Requirements => "requirements",
+            Lang::Zsh => "zsh",
+            Lang::PowerShell => "powershell",
+            Lang::GoMod => "gomod",
+            Lang::Proto => "proto",
+            Lang::Rst => "rst",
             Lang::Text => "text",
         }
     }
@@ -89,12 +123,12 @@ impl Lang {
         Lang::ALL.into_iter().find(|l| l.name() == name)
     }
 
-    /// Selects a `Lang` from a file path by extension, with a few
-    /// extensionless build files keyed by basename (Makefile, Dockerfile, …).
-    /// Unknown or grammar-less types resolve to [`Lang::Text`], so any file
-    /// can always be opened and losslessly round-tripped — the function is
-    /// total. Matching is case-insensitive on the extension; dotfiles
-    /// (".env") are text.
+    /// Selects a `Lang` from a file path by extension, with build and
+    /// config files keyed by basename (Makefile, Dockerfile, Gemfile, go.mod,
+    /// .zshrc, requirements files, …). Unknown or grammar-less types resolve
+    /// to [`Lang::Text`], so any file can always be opened and losslessly
+    /// round-tripped — the function is total. Matching is case-insensitive
+    /// on the extension; other dotfiles (".env") are text.
     pub fn for_path(path: &str) -> Lang {
         let base = Path::new(path)
             .file_name()
@@ -102,9 +136,20 @@ impl Lang {
             .unwrap_or_default();
         match base.as_str() {
             "Makefile" | "makefile" | "GNUmakefile" => return Lang::Makefile,
+            "Rakefile" | "Gemfile" | "Podfile" | "Fastfile" | "Brewfile" | "Vagrantfile"
+            | "config.ru" => return Lang::Ruby,
+            "Dockerfile" | "Containerfile" => return Lang::Dockerfile,
+            ".zshrc" | ".zshenv" | ".zprofile" => return Lang::Zsh,
+            "go.mod" => return Lang::GoMod,
             // No grammar binding exists for these; round-trip via text fallback.
-            "Dockerfile" | "Containerfile" | "Justfile" | "justfile" => return Lang::Text,
+            "Justfile" | "justfile" => return Lang::Text,
             _ => {}
+        }
+        if base.starts_with("Dockerfile.") || base.starts_with("Containerfile.") {
+            return Lang::Dockerfile;
+        }
+        if is_requirements_file(path, &base) {
+            return Lang::Requirements;
         }
         let ext = match base.rfind('.') {
             // i > 0 so dotfiles (".env") are text.
@@ -118,18 +163,44 @@ impl Lang {
             ".js" | ".jsx" | ".mjs" | ".cjs" => Lang::JavaScript,
             ".py" | ".pyi" => Lang::Python,
             ".rs" => Lang::Rust,
-            ".json" => Lang::Json,
+            ".json" | ".jsonc" | ".webmanifest" => Lang::Json,
             ".html" | ".htm" => Lang::Html,
             ".css" => Lang::Css,
-            ".yaml" | ".yml" => Lang::Yaml,
+            ".yaml" | ".yml" | ".cff" => Lang::Yaml,
             ".toml" => Lang::Toml,
-            ".xml" => Lang::Xml,
+            ".xml" | ".plist" | ".svg" | ".wxs" | ".wxl" | ".manifest" | ".xsl" => Lang::Xml,
             ".mk" => Lang::Makefile,
             ".sh" | ".bash" => Lang::Bash,
-            ".md" | ".markdown" => Lang::Markdown,
+            ".md" | ".markdown" | ".mdx" => Lang::Markdown,
+            ".rb" | ".gemspec" | ".rake" | ".podspec" => Lang::Ruby,
+            ".dockerfile" => Lang::Dockerfile,
+            ".sql" => Lang::Sql,
+            ".ini" | ".cfg" => Lang::Ini,
+            ".zsh" => Lang::Zsh,
+            ".ps1" | ".psm1" | ".psd1" => Lang::PowerShell,
+            ".proto" => Lang::Proto,
+            ".rst" => Lang::Rst,
             _ => Lang::Text,
         }
     }
+}
+
+/// Whether `path`, whose file name is `base`, is a pip requirements file:
+/// `requirements.txt`, `requirements-*.txt`, `requirements_*.txt`, or a
+/// `.txt` directly inside a folder named `requirements`. Any other `.txt` is
+/// prose.
+fn is_requirements_file(path: &str, base: &str) -> bool {
+    let Some(stem) = base.strip_suffix(".txt") else {
+        return false;
+    };
+    let in_folder = Path::new(path)
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|dir| dir == "requirements");
+    stem == "requirements"
+        || stem.starts_with("requirements-")
+        || stem.starts_with("requirements_")
+        || in_folder
 }
 
 impl fmt::Display for Lang {
@@ -289,7 +360,7 @@ impl Adapter {
     /// it polyglot. TypeScript and TSX both come from the
     /// tree-sitter-typescript crate via its two distinct language constants.
     pub fn new() -> Adapter {
-        let langs: [(Lang, ts::Language); 15] = [
+        let langs: [(Lang, ts::Language); 25] = [
             (Lang::Go, tree_sitter_go::LANGUAGE.into()),
             (
                 Lang::TypeScript,
@@ -308,6 +379,19 @@ impl Adapter {
             (Lang::Makefile, tree_sitter_make::LANGUAGE.into()),
             (Lang::Bash, tree_sitter_bash::LANGUAGE.into()),
             (Lang::Markdown, tree_sitter_md::LANGUAGE.into()),
+            (Lang::Ruby, tree_sitter_ruby::LANGUAGE.into()),
+            (Lang::Dockerfile, tree_sitter_containerfile::LANGUAGE.into()),
+            (Lang::Sql, tree_sitter_sequel::LANGUAGE.into()),
+            (Lang::Ini, tree_sitter_ini::LANGUAGE.into()),
+            (
+                Lang::Requirements,
+                tree_sitter_requirements::LANGUAGE.into(),
+            ),
+            (Lang::Zsh, tree_sitter_zsh::LANGUAGE.into()),
+            (Lang::PowerShell, tree_sitter_powershell::LANGUAGE.into()),
+            (Lang::GoMod, tree_sitter_gomod_orchard::LANGUAGE.into()),
+            (Lang::Proto, tree_sitter_proto::LANGUAGE.into()),
+            (Lang::Rst, tree_sitter_rst::LANGUAGE.into()),
         ];
         Adapter {
             langs: langs.into_iter().collect(),
@@ -608,10 +692,8 @@ mod tests {
             ("README.md", Lang::Markdown),
             // Fallback-to-text cases: dotfiles, no extension, no grammar.
             (".env", Lang::Text),
-            ("Dockerfile", Lang::Text),
             ("Justfile", Lang::Text),
             ("notes.txt", Lang::Text),
-            ("component.mdx", Lang::Text),
             ("style.scss", Lang::Text),
             // A source language bage has no grammar for is an unknown file,
             // so the caller decides whether to refuse it.
@@ -621,7 +703,6 @@ mod tests {
             ("v.hpp", Lang::Text),
             ("w.cpp", Lang::Text),
             ("p.cs", Lang::Text),
-            ("r.rb", Lang::Text),
             ("noext", Lang::Text),
             ("", Lang::Text),
             ("dir/sub/file.go", Lang::Go),
@@ -629,6 +710,158 @@ mod tests {
         for (path, want) in cases {
             assert_eq!(Lang::for_path(path), *want, "path {path:?}");
         }
+    }
+
+    /// Reads a file under `testdata/grammars`.
+    fn testdata(name: &str) -> Vec<u8> {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/grammars/");
+        std::fs::read(format!("{path}{name}")).unwrap_or_else(|e| panic!("{name}: {e}"))
+    }
+
+    /// The kinds of every ERROR and MISSING node under `n`.
+    fn defects(n: &Node) -> Vec<String> {
+        let mut out = Vec::new();
+        n.walk(&mut |c| {
+            if c.kind == "ERROR" || c.missing {
+                out.push(format!("{} at {}..{}", c.kind, c.start_byte, c.end_byte));
+            }
+        });
+        out
+    }
+
+    #[test]
+    fn known_formats_map_to_the_grammar_they_are_written_in() {
+        let cases: &[(&str, Lang)] = &[
+            ("settings.jsonc", Lang::Json),
+            ("site.webmanifest", Lang::Json),
+            ("CITATION.cff", Lang::Yaml),
+            ("Info.plist", Lang::Xml),
+            ("icon.svg", Lang::Xml),
+            ("Product.wxs", Lang::Xml),
+            ("Strings.wxl", Lang::Xml),
+            ("app.manifest", Lang::Xml),
+            ("style.xsl", Lang::Xml),
+            ("page.mdx", Lang::Markdown),
+        ];
+        for (name, want) in cases {
+            assert_eq!(Lang::for_path(name), *want, "{name}");
+            let src = testdata(name);
+            let tree = Adapter::new().parse(*want, &src).unwrap();
+            assert_eq!(defects(&tree.root), Vec::<String>::new(), "{name}");
+        }
+    }
+
+    #[test]
+    fn light_language_names_map_to_their_grammars() {
+        let cases: &[(&str, &str)] = &[
+            ("lib/greeter.rb", "ruby"),
+            ("Rakefile", "ruby"),
+            ("Gemfile", "ruby"),
+            ("ios/Podfile", "ruby"),
+            ("fastlane/Fastfile", "ruby"),
+            ("Brewfile", "ruby"),
+            ("Vagrantfile", "ruby"),
+            ("bage.gemspec", "ruby"),
+            ("lib/tasks/db.rake", "ruby"),
+            ("Pods.podspec", "ruby"),
+            ("config.ru", "ruby"),
+            ("Dockerfile", "dockerfile"),
+            ("Dockerfile.dev", "dockerfile"),
+            ("app.Dockerfile", "dockerfile"),
+            ("Containerfile", "dockerfile"),
+            ("Containerfile.prod", "dockerfile"),
+            ("db/schema.sql", "sql"),
+            ("php.ini", "ini"),
+            ("pip.cfg", "ini"),
+            ("setup.cfg", "ini"),
+            ("tox.ini", "ini"),
+            ("requirements.txt", "requirements"),
+            ("requirements-dev.txt", "requirements"),
+            ("requirements_test.txt", "requirements"),
+            ("requirements/base.txt", "requirements"),
+            ("prompt.zsh", "zsh"),
+            (".zshrc", "zsh"),
+            ("home/.zshenv", "zsh"),
+            (".zprofile", "zsh"),
+            ("build.ps1", "powershell"),
+            ("Tools.psm1", "powershell"),
+            ("Tools.psd1", "powershell"),
+            ("go.mod", "gomod"),
+            ("api/v1/user.proto", "proto"),
+            ("docs/guide.rst", "rst"),
+            // Near misses stay text.
+            (".editorconfig", "text"),
+            ("notes.txt", "text"),
+            ("requirements/sub/base.txt", "text"),
+            ("requirements.lock", "text"),
+            ("go.work", "text"),
+            ("Rakefile.bak", "text"),
+        ];
+        for (path, want) in cases {
+            assert_eq!(Lang::for_path(path).name(), *want, "{path}");
+        }
+    }
+
+    #[test]
+    fn light_language_testdata_parses_clean() {
+        for name in [
+            "greeter.rb",
+            "Podfile",
+            "Dockerfile",
+            "schema.sql",
+            "config.ini",
+            "requirements.txt",
+            "functions.zsh",
+            "tools.ps1",
+            "go.mod",
+            "api.proto",
+            "guide.rst",
+        ] {
+            let lang = Lang::for_path(name);
+            assert_ne!(lang, Lang::Text, "{name}");
+            let tree = Adapter::new().parse(lang, &testdata(name)).unwrap();
+            assert_eq!(defects(&tree.root), Vec::<String>::new(), "{name}");
+        }
+    }
+
+    /// go.work shares go.mod's shape but adds `use`, which the go.mod
+    /// grammar does not know: a go.work file stays text.
+    #[test]
+    fn the_go_mod_grammar_misreads_go_work() {
+        let gomod = Lang::from_name("gomod").expect("gomod is registered");
+        let tree = Adapter::new().parse(gomod, &testdata("go.work")).unwrap();
+        assert_ne!(defects(&tree.root), Vec::<String>::new());
+    }
+
+    /// A heredoc whose end word is longer than the scanner's saved state once
+    /// wrote past its buffer or aborted. Parsing it, and reparsing it after
+    /// an edit (which restores the saved state), must succeed.
+    #[test]
+    fn a_ruby_heredoc_with_a_300_byte_end_word_parses() {
+        let ruby = Lang::from_name("ruby").expect("ruby is registered");
+        let word = "E".repeat(300);
+        let src = format!("x = <<~{word}\n  body\n{word}\ny = 1\n");
+        let a = Adapter::new();
+        let mut tree = a.parse(ruby, src.as_bytes()).unwrap();
+        assert_eq!(tree.root.end_byte, src.len());
+        assert_eq!(defects(&tree.root), Vec::<String>::new());
+        let edited = src.replace("y = 1", "y = 22");
+        let at = src.find("y = 1").unwrap() + 4;
+        let row = src[..at].matches('\n').count();
+        let col = at - src[..at].rfind('\n').map_or(0, |i| i + 1);
+        let edit = InputEdit {
+            start_byte: at,
+            old_end_byte: at + 1,
+            new_end_byte: at + 2,
+            start_point: Point { row, col },
+            old_end_point: Point { row, col: col + 1 },
+            new_end_point: Point { row, col: col + 2 },
+        };
+        let again = a
+            .parse_incremental(ruby, edited.as_bytes(), &mut tree, edit)
+            .unwrap();
+        assert_eq!(again.root.end_byte, edited.len());
+        assert_eq!(defects(&again.root), Vec::<String>::new());
     }
 
     #[test]
@@ -649,6 +882,16 @@ mod tests {
             (Lang::Makefile, b"all:\n\techo hi\n"),
             (Lang::Bash, b"echo hi\n"),
             (Lang::Markdown, b"# Title\n\nbody\n"),
+            (Lang::Ruby, b"def f\n  1\nend\n"),
+            (Lang::Dockerfile, b"FROM alpine\nRUN true\n"),
+            (Lang::Sql, b"SELECT 1;\n"),
+            (Lang::Ini, b"[a]\nb = 1\n"),
+            (Lang::Requirements, b"requests==2.32.3\n"),
+            (Lang::Zsh, b"f() { print hi }\n"),
+            (Lang::PowerShell, b"function F { 1 }\n"),
+            (Lang::GoMod, b"module a\n\ngo 1.25\n"),
+            (Lang::Proto, b"syntax = \"proto3\";\nmessage M {}\n"),
+            (Lang::Rst, b"Title\n=====\n\nbody\n"),
         ];
         let a = Adapter::new();
         for (lang, src) in snippets {

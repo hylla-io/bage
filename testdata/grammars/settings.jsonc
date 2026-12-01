@@ -1,0 +1,8 @@
+// Editor settings for the workspace.
+{
+  /* The formatter runs on save. */
+  "editor.formatOnSave": true,
+  "files.exclude": {
+    "**/target": true // build output
+  }
+}

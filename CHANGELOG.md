@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.23.0 — light grammars and more names mapped (source breaks)
+
+### Source breaks
+
+- `parser::Lang` gains `Ruby`, `Dockerfile`, `Sql`, `Ini`, `Requirements`, `Zsh`,
+  `PowerShell`, `GoMod`, `Proto` and `Rst`. An exhaustive match needs their arms.
+  `Lang::ALL` holds 26 languages; `Lang::from_name` knows `ruby`, `dockerfile`, `sql`, `ini`,
+  `requirements`, `zsh`, `powershell`, `gomod`, `proto` and `rst`.
+
+### Added
+
+- Light grammars: blocks come from the grammar; there is no language-server work for them.
+  - Ruby (`.rb`, `.gemspec`, `.rake`, `.podspec`, `Rakefile`, `Gemfile`, `Podfile`,
+    `Fastfile`, `Brewfile`, `Vagrantfile`, `config.ru`): classes, modules and methods. A file of
+    top-level calls only (a Podfile, a Gemfile) has no blocks.
+  - Dockerfile (`Dockerfile`, `Dockerfile.*`, `*.Dockerfile`, `Containerfile`,
+    `Containerfile.*`): each instruction; a `FROM … AS name` is named by its stage name.
+  - SQL (`.sql`): each statement, named by the table it creates or writes, else by its first
+    words.
+  - INI (`.ini`, `.cfg`): each section, named by its title, and each setting before the first
+    section.
+  - pip requirements (`requirements.txt`, `requirements-*.txt`, `requirements_*.txt`, a `.txt`
+    directly in a `requirements` folder): one block per requirement, named by its package.
+  - zsh (`.zsh`, `.zshrc`, `.zshenv`, `.zprofile`): functions.
+  - PowerShell (`.ps1`, `.psm1`, `.psd1`): functions, classes, class members, enums.
+  - go.mod: each directive, and each line of a `require` or `replace` block, named by its module
+    path. `go.work` stays text: the grammar does not know its `use` directive.
+  - Protocol Buffers (`.proto`): messages, enums, services and rpcs.
+  - reStructuredText (`.rst`): section titles and directives.
+- More names map to grammars bage had: `.jsonc` and `.webmanifest` to JSON; `.cff` to YAML;
+  `.plist`, `.svg`, `.wxs`, `.wxl`, `.manifest` and `.xsl` to XML; `.mdx` to Markdown.
+- Dependencies: `tree-sitter-containerfile`, `tree-sitter-sequel`, `tree-sitter-ini`,
+  `tree-sitter-requirements`, `tree-sitter-zsh`, `tree-sitter-powershell`,
+  `tree-sitter-gomod-orchard`, `tree-sitter-proto` and `tree-sitter-rst`, pinned exactly, and
+  `tree-sitter-ruby` from a git commit that fixes two heredoc faults in its scanner.
+
+### Behaviour
+
+- A Dockerfile, an `.mdx` file and the names above no longer parse as `line` blocks.
+- LSP languageIds are unchanged: `.rb` and the other new names still open as `plaintext`.
+
 ## 0.22.0 — batched definition and implementation queries
 
 ### Added
