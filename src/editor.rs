@@ -25,7 +25,7 @@ use crate::session::{
 /// over the staged bytes. `lsp_command` names the language-server command
 /// (argv) used by rename; it may be empty when rename is not needed. `lang`
 /// is optional: when `None` each file's language is auto-detected from its
-/// path via [`Lang::for_path`], so an agent IDE can open a mixed-language
+/// path and bytes via [`Lang::for_file`], so an agent IDE can open a mixed-language
 /// tree; when set it forces that language for every file.
 #[derive(Default)]
 pub struct Config {
@@ -642,6 +642,43 @@ mod tests {
         assert_eq!(
             std::fs::read(&path).unwrap(),
             b"package main\n\nfunc g() {}\n"
+        );
+    }
+
+    /// A whole go.mod block replaced by text with no line break keeps the
+    /// lines around it apart: the block ends before its line breaks.
+    #[test]
+    fn replacing_a_whole_go_directive_keeps_the_file_well_formed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ed = editor(&dir);
+        let path = dir.path().join("go.mod");
+        let path_str = path.to_string_lossy().into_owned();
+        let src = b"module example.com/app\n\ngo 1.25.0\n\nrequire example.com/x v1.0.0\n";
+        std::fs::write(&path, src).unwrap();
+
+        let read = ed.read(&path_str, &ReadOptions::default()).unwrap();
+        let go = read
+            .blocks
+            .iter()
+            .find(|b| b.kind == "go_directive")
+            .expect("a go directive block");
+        let li = LineIndex::new(src);
+        let reg = li.fill_line_cols(Region {
+            path: path_str.clone(),
+            start_byte: go.start_byte as i64,
+            end_byte: go.end_byte as i64,
+            region_hash: go.region_hash.clone(),
+            ..Default::default()
+        });
+        let edits = [Edit {
+            region: reg,
+            new_text: "go 1.26.0".to_string(),
+        }];
+        let anchors = [crate::region::file_anchor(ed.hasher(), &path_str, src)];
+        ed.apply(&edits, &anchors).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "module example.com/app\n\ngo 1.26.0\n\nrequire example.com/x v1.0.0\n"
         );
     }
 

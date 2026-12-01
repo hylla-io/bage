@@ -169,7 +169,23 @@ inserts at `--at-byte`, `--append` (EOF), or `--before-line` / `--after-line`, s
 - **Code grammars:** Go, TypeScript, TSX, JavaScript, Python, Rust — Hylla's MVP code
   languages.
 - **Data and document grammars:** JSON, HTML, CSS, YAML, TOML, XML, Makefile, Bash, Markdown.
-- Every grammar above (15) parses and round-trips; Båge parses, outlines and edits each one.
+- **Light grammars** (blocks come from the grammar; no language-server work): Ruby, zsh,
+  PowerShell, Dockerfile, SQL, INI, pip requirements, go.mod, Protocol Buffers,
+  reStructuredText.
+- **Component files** (Svelte `.svelte`, Vue `.vue`, Astro `.astro`): the outer grammar gives
+  the script, style, Vue template, Astro frontmatter and top-level markup blocks; each script
+  is parsed again as JavaScript or TypeScript (`lang="ts"`; Astro frontmatter and scripts are
+  TypeScript) and each plain-CSS style as CSS, and their blocks are listed inside, at their bytes
+  in the whole file. A style or script in another language (`lang="scss"`), or a script whose
+  `type` is no JavaScript type (`application/ld+json`), stays one block.
+- Every grammar above (28) parses and round-trips; Båge parses, outlines and edits each one.
+- **Justfiles** (`justfile`, `Justfile`, `.justfile`, `*.just`) are read by Båge's own
+  line-based parser: recipes (with the comment and attribute lines above them), assignments,
+  aliases, settings, imports, modules and exports.
+- **Other names mapped to a grammar:** `.jsonc` and `.webmanifest` are JSON; `.cff` is YAML;
+  `.plist`, `.svg`, `.wxs`, `.wxl`, `.manifest` (when it starts with `<`) and `.xsl` are XML;
+  `.mdx` is Markdown. A `.cfg` is INI only when its first line that is neither blank nor a
+  comment opens a `[section]`; any other is text.
 - **Outline names are verified** against each code language's own server.
 - **Outline names** come from the grammar's own fields (`name`), never from a return or field
   type. A Python decorated definition takes the name of what it decorates. A TypeScript/JavaScript member key
@@ -181,8 +197,8 @@ inserts at `--at-byte`, `--append` (EOF), or `--before-line` / `--after-line`, s
   interface or enum body is unnamed. These
   rules apply to a clean parse: a block whose top-level item holds a parse ERROR, or whose whole
   file parses to an ERROR root, keeps exactly its v0.11.0 name. Full rule: SPEC §9.4.
-- **Text fallback (lossless, no grammar):** MDX, SCSS, Dockerfile, `.txt`, dotfiles, and any
-  file whose language has no grammar here (C, C++, C#, Java and Ruby sources included): the
+- **Text fallback (lossless, no grammar):** SCSS, `.txt`, dotfiles, and any
+  file whose language has no grammar here (C, C++, C# and Java sources included): the
   file is one `document` of `line` blocks, and `Lang::for_path` returns `Lang::Text`.
 - **LSP rename:** UTF-16-aware client driving any stdio language server. gopls and
   rust-analyzer do full cross-file rename natively, and pyright across files because the

@@ -529,7 +529,7 @@ pub struct Plan {
 /// The configured FILE-LEG edit engine. `formatter` and `linter` may be
 /// `None` to skip the corresponding step. `lang`, when set, forces that
 /// language for every file; when `None` each file's language is
-/// auto-detected from its path via [`Lang::for_path`]. A single `Session` is
+/// auto-detected from its path via [`Lang::for_file`]. A single `Session` is
 /// safe for concurrent `prepare`/`commit` calls: the per-file lock map
 /// serializes writers to the same file while letting different files proceed
 /// in parallel (SPEC §8.3).
@@ -767,10 +767,11 @@ impl Session {
         }
     }
 
-    /// The language for `path`: the per-session override when set, otherwise
-    /// auto-detected from the path ([`Lang::for_path`] is total).
-    fn lang_for(&self, path: &str) -> Lang {
-        self.lang.unwrap_or_else(|| Lang::for_path(path))
+    /// The language for `path` holding `src`: the per-session override when
+    /// set, otherwise auto-detected from the path and, where an extension
+    /// names several formats, the bytes ([`Lang::for_file`] is total).
+    fn lang_for(&self, path: &str, src: &[u8]) -> Lang {
+        self.lang.unwrap_or_else(|| Lang::for_file(path, src))
     }
 
     /// Returns the writer lock for a path, creating it on first use under
@@ -832,7 +833,7 @@ impl Session {
                     source: e,
                 })?;
 
-            self.format_lint_parse(path, self.lang_for(path), &spliced)?;
+            self.format_lint_parse(path, self.lang_for(path, &spliced), &spliced)?;
 
             intent.edits.extend(resolved);
             intent
@@ -1001,7 +1002,7 @@ impl Session {
         live: &[u8],
         edits: &[region::Edit],
     ) -> Result<Vec<FileEdit>, SessionError> {
-        let lang = self.lang_for(path);
+        let lang = self.lang_for(path, live);
         edits
             .iter()
             .map(|e| {
@@ -1434,7 +1435,7 @@ impl Session {
         let _guard = lock.lock().expect("file lock poisoned");
 
         let staged = content.as_bytes();
-        let lang = lang.unwrap_or_else(|| self.lang_for(path));
+        let lang = lang.unwrap_or_else(|| self.lang_for(path, staged));
         self.format_lint_parse(path, lang, staged)?;
 
         mkdir_parents(path)?;
@@ -1751,7 +1752,11 @@ impl Session {
                     return Err(SessionError::Exists { path: path.clone() });
                 }
                 let staged = content.as_bytes().to_vec();
-                self.format_lint_parse(path, lang.unwrap_or_else(|| self.lang_for(path)), &staged)?;
+                self.format_lint_parse(
+                    path,
+                    lang.unwrap_or_else(|| self.lang_for(path, &staged)),
+                    &staged,
+                )?;
                 intent.creates.push(path.clone());
                 Ok(Prepared::Create {
                     path: path.clone(),
@@ -1810,7 +1815,7 @@ impl Session {
                         path: path.clone(),
                         source: err,
                     })?;
-                self.format_lint_parse(&path, self.lang_for(&path), &spliced)?;
+                self.format_lint_parse(&path, self.lang_for(&path, &spliced), &spliced)?;
                 intent.originals.insert(path.clone(), live);
                 Ok(Prepared::Edit {
                     path,

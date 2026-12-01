@@ -1,6 +1,6 @@
 [package]
 name = "bage"
-version = "0.22.0"
+version = "0.23.0"
 edition = "2024"
 
 [dependencies]
@@ -12,20 +12,34 @@ serde_json = { version = "=1.0.151", features = ["preserve_order"] }
 tempfile = "=3.27.0"
 thiserror = "=2.0.20"
 tree-sitter = "=0.27.0"
+tree-sitter-astro-next = "=0.1.1"
 tree-sitter-bash = "=0.25.1"
+tree-sitter-containerfile = "=0.9.2"
 tree-sitter-css = "=0.25.0"
 tree-sitter-go = "=0.25.0"
+tree-sitter-gomod-orchard = "=0.5.8"
 tree-sitter-html = "=0.23.2"
+tree-sitter-ini = "=1.4.0"
 tree-sitter-javascript = "=0.25.0"
 tree-sitter-json = "=0.24.8"
 tree-sitter-make = "=1.1.1"
 tree-sitter-md = "=0.5.3"
+tree-sitter-powershell = "=0.26.6"
+tree-sitter-proto = "=0.6.1"
 tree-sitter-python = "=0.25.0"
+tree-sitter-requirements = "=0.6.1"
+tree-sitter-rst = "=0.2.0"
+# WHY: release 0.23.1 has two heredoc serialization faults in its scanner (a one-byte write past the buffer; an abort on a long end word); this commit fixes them and no release holds it. Back to a release when one does. Hylla board card d2110c3d-149f-440a-a7cb-de47cc9424ea.
+tree-sitter-ruby = { git = "https://github.com/tree-sitter/tree-sitter-ruby", rev = "ad907a69da0c8a4f7a943a7fe012712208da6dee" }
 tree-sitter-rust = "=0.24.2"
+tree-sitter-sequel = "=0.3.13"
+tree-sitter-svelte-ng = "=1.0.2"
 tree-sitter-toml-ng = "=0.7.0"
 tree-sitter-typescript = "=0.23.2"
+tree-sitter-vue-next = "=0.1.0"
 tree-sitter-xml = "=0.7.0"
 tree-sitter-yaml = "=0.7.2"
+tree-sitter-zsh = "=0.64.3"
 xxhash-rust = { version = "=0.8.18", features = ["xxh64"] }
 
 [dev-dependencies]

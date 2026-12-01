@@ -1,0 +1,32 @@
+# Build helpers for the demo.
+
+set shell := ["bash", "-uc"]
+set dotenv-load
+
+import? 'local.just'
+mod deploy 'ci/deploy.just'
+
+alias b := build
+
+export RUST_LOG := "info"
+version := `git describe --tags`
+banner := """
+  Demo
+  build
+"""
+
+# Build the project.
+# Pass a profile to choose one.
+[group('dev')]
+build profile='debug': fmt
+    cargo build --profile {{profile}}
+
+    echo done
+
+@fmt:
+    cargo fmt
+
+[private]
+_cleanup:
+    #!/usr/bin/env bash
+    rm -rf tmp

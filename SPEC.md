@@ -247,7 +247,9 @@ edit **any** file.
 ### §9.1 `Lang::for_path` — total language selection
 `Lang::for_path(path: &str) -> Lang` maps a path to a `Lang` by extension (case-insensitive)
 plus a few basenames (`Makefile`/`GNUmakefile`/`.mk` → `Make`; `Dockerfile`/`Containerfile` →
-`Text`). It **never returns an unknown** — unknown extensions, dotfiles (`.env`, `.gitignore`),
+`Dockerfile`; `Gemfile`/`Rakefile`/`Podfile`/… → `Ruby`; `.zshrc`/`.zshenv`/`.zprofile` → `Zsh`;
+`go.mod` → `GoMod`; requirements files → `Requirements`; `justfile`/`Justfile`/`.justfile` and
+`.just` → `Just`; `.svelte` → `Svelte`, `.vue` → `Vue`, `.astro` → `Astro`). It **never returns an unknown** — unknown extensions, dotfiles (`.env`, `.gitignore`),
 extensionless and empty paths resolve to `Lang::Text`. Every file is therefore at least
 text-editable (table- + property-enforced). `Config::lang` is an **optional override**: `None`
 means auto-detect per file via `Lang::for_path`; `Some(lang)` forces that language for every
@@ -262,13 +264,26 @@ there is no native tree, `changed_ranges` degrades to a full reparse. This is th
 makes the grammar-less open→edit→write path corruption-proof.
 
 ### §9.3 Grammar + LSP coverage matrix
-- **15 tree-sitter grammars** (real parse + round-trip fixtures). Code: Go, TypeScript, TSX,
+- **28 tree-sitter grammars** (real parse + round-trip fixtures). Code: Go, TypeScript, TSX,
   JavaScript, Python, Rust — Hylla's MVP code languages. Data and documents: JSON, HTML, CSS,
-  YAML, TOML, XML, Makefile, Bash, **Markdown**. Båge parses, outlines and edits every one.
+  YAML, TOML, XML, Makefile, Bash, **Markdown**. Light (blocks from the grammar, no
+  language-server work): Ruby, zsh, PowerShell, Dockerfile, SQL, INI, pip requirements, go.mod,
+  Protocol Buffers, reStructuredText. Components: Svelte, Vue, Astro. Båge parses, outlines and
+  edits every one.
+- **Component files** (Svelte, Vue, Astro): the outer grammar gives the script, style, Vue
+  template, Astro frontmatter and top-level markup blocks, and every script and style inside
+  markup. Each script is parsed again as JavaScript or TypeScript by its `lang` attribute
+  (`ts` → TypeScript, none → JavaScript; Astro frontmatter and scripts are TypeScript) and each
+  plain-CSS style as CSS. Their blocks are listed inside the outer block, at their bytes in the
+  whole file, and the region resolver finds them by hash there. A script or style in another
+  language (`lang="scss"`) stays one block.
+- **Justfiles** have no grammar crate that fits; Båge's own line-based parser lists recipes (from
+  the comment and attribute lines above the header to the last body line), assignments,
+  aliases, settings, imports, modules and exports, with no native tree.
 - **Outline names are verified** against each code language's server.
-- **Text fallback** (lossless, no grammar): MDX, SCSS, Dockerfile, `.txt`, dotfiles, and any
+- **Text fallback** (lossless, no grammar): SCSS, `.txt`, dotfiles, and any
   unknown type. A source language with no grammar here is an unknown type: `.c`, `.h`, `.cc`,
-  `.cpp`, `.cxx`, `.hpp`, `.hh`, `.hxx`, `.cs`, `.java` and `.rb` are `Lang::Text`, and their
+  `.cpp`, `.cxx`, `.hpp`, `.hh`, `.hxx`, `.cs` and `.java` are `Lang::Text`, and their
   LSP languageId is `plaintext`. The host decides whether to refuse such a file.
 - **LSP rename availability VARIES by design** — it is an accelerator, not a precondition (the
   graph/LLM path covers what an LSP can't). gopls and rust-analyzer do full cross-file rename

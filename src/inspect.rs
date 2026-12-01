@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tree_sitter::Node as TsNode;
 
 use crate::hashing::{self, Hasher};
-use crate::parser::{Adapter, ByteRange, Lang, Node, ParserPort, Point, Tree};
+use crate::parser::{Adapter, ByteRange, Embedded, Lang, Node, ParserPort, Point, Tree};
 use crate::region::{self, LINE_SENTINEL, LineIndex, Region};
 
 // The tier-2 analysis substrate is a sibling read-only surface over an
@@ -61,13 +61,13 @@ pub enum InspectError {
 pub struct OpenedFile {
     /// The file path that was opened (as supplied by the caller).
     pub path: String,
-    /// The language selected for the path via [`Lang::for_path`].
+    /// The language selected for the file via [`Lang::for_file`].
     pub lang: Lang,
     /// The parsed CST together with the source bytes it was parsed from.
     pub tree: Tree,
 }
 
-/// Reads `path`, selects a language with [`Lang::for_path`] (falling back to
+/// Reads `path`, selects a language with [`Lang::for_file`] (falling back to
 /// the grammar-free text mode for any type without a registered grammar, so
 /// ANY file opens), and parses it with the same tree-sitter adapter Båge
 /// edits with.
@@ -80,7 +80,7 @@ pub fn open_file(path: &str) -> Result<OpenedFile, InspectError> {
 }
 
 /// Parses `src` as the bytes of `path` with `parser`, the language chosen by
-/// [`Lang::for_path`] as [`open_file`] chooses it. Where the bytes come from
+/// [`Lang::for_file`] as [`open_file`] chooses it. Where the bytes come from
 /// is the caller's: a git blob, a buffer not yet written.
 ///
 /// The one parse a file needs. [`read_blocks`], [`read_placed_blocks`],
@@ -93,7 +93,7 @@ pub fn open_bytes(
     path: &str,
     src: &[u8],
 ) -> Result<OpenedFile, InspectError> {
-    let lang = Lang::for_path(path);
+    let lang = Lang::for_file(path, src);
     let tree = parser.parse(lang, src).map_err(|e| InspectError::Parse {
         path: path.to_string(),
         lang,
@@ -145,23 +145,117 @@ pub struct Symbol {
 /// HTML) and Markdown instead list their named-block kinds — pairs, tables,
 /// elements, rule sets, document blocks — via [`data_decl_kinds`]. For the
 /// grammar-free text fallback
-/// it returns one symbol per source line.
+/// it returns one symbol per source line. A justfile lists the items bage's
+/// own parser found; a Svelte, Vue or Astro file lists its outer blocks with
+/// the blocks of its scripts and styles inside them.
 ///
 /// The text fallback is identified by the absence of a native engine tree
-/// ([`Tree::has_native`]), NOT by root kind: some real grammars (e.g. HTML)
-/// also use a "document" root, so the engine-free handle is the unambiguous
-/// discriminator.
+/// ([`Tree::has_native`]) on any language but a justfile, NOT by root kind:
+/// some real grammars (e.g. HTML) also use a "document" root.
 pub fn outline(tree: &Tree, lang: Lang) -> Vec<Symbol> {
     let Some(native) = tree.native_root() else {
-        return outline_lines(&tree.source);
+        if lang != Lang::Just {
+            return outline_lines(&tree.source);
+        }
+        // A justfile's items come from bage's own parser, with no engine tree.
+        let mut out = Vec::new();
+        walk_decls(&tree.root, None, true, &tree.source, lang, 0, &mut out);
+        return out;
     };
+    if matches!(lang, Lang::Svelte | Lang::Vue | Lang::Astro) {
+        return component_outline(tree);
+    }
     let mut out = Vec::new();
     let misread = native.is_error();
-    // A data grammar names its blocks from the materialized tree alone, so
-    // walking the engine tree beside it would only cost time.
-    let twin = data_decl_kinds(lang).is_none().then_some(native);
+    // A data grammar, a Dockerfile and go.mod name their blocks from the
+    // materialized tree alone, so walking the engine tree beside it would
+    // only cost time.
+    let named_by_fields =
+        data_decl_kinds(lang).is_none() && !matches!(lang, Lang::Dockerfile | Lang::GoMod);
+    let twin = named_by_fields.then_some(native);
     walk_decls(&tree.root, twin, misread, &tree.source, lang, 0, &mut out);
     out
+}
+
+/// A Svelte, Vue or Astro file's outline. The outer grammar gives the
+/// blocks at the top of the file (a script, a style, a Vue template, Astro's
+/// frontmatter, each piece of markup) and each script and style inside
+/// markup; each region parsed with its own grammar adds its own outline,
+/// moved to its bytes in the whole file, so its blocks sit inside the outer
+/// block that holds them.
+fn component_outline(tree: &Tree) -> Vec<Symbol> {
+    const TOP: [&str; 10] = [
+        "frontmatter",
+        "template_element",
+        "element",
+        "if_statement",
+        "each_statement",
+        "await_statement",
+        "key_statement",
+        "snippet_statement",
+        "script_element",
+        "style_element",
+    ];
+    let src = &tree.source;
+    let mut out = Vec::new();
+    let mut open: Vec<(&Node, usize)> = vec![(&tree.root, 0)];
+    while let Some((n, depth)) = open.pop() {
+        for c in &n.children {
+            let embedded = matches!(c.kind.as_str(), "script_element" | "style_element");
+            if c.named && (embedded || (depth == 0 && TOP.contains(&c.kind.as_str()))) {
+                let name = tag_name_node(c, "tag_name");
+                out.push(Symbol {
+                    kind: c.kind.clone(),
+                    name: name.map(|t| node_text(t, src)).unwrap_or_default(),
+                    start_byte: c.start_byte,
+                    end_byte: c.end_byte,
+                    start_line: c.start_point.row + 1,
+                    end_line: c.end_point.row + 1,
+                    start_point: c.start_point,
+                    end_point: c.end_point,
+                    name_range: name.map(|t| ByteRange {
+                        start: t.start_byte,
+                        end: t.end_byte,
+                    }),
+                });
+            }
+            if !embedded {
+                open.push((c, depth + 1));
+            }
+        }
+    }
+    for e in tree.embedded() {
+        out.extend(outline(&e.tree, e.lang).into_iter().map(|s| moved(s, e)));
+    }
+    out.sort_by_key(|s| (s.start_byte, std::cmp::Reverse(s.end_byte)));
+    out
+}
+
+/// `s`, listed in an embedded region's own outline, at its bytes, rows and
+/// columns in the whole file.
+fn moved(s: Symbol, e: &Embedded) -> Symbol {
+    let at = |p: Point| Point {
+        row: e.start_point.row + p.row,
+        col: if p.row == 0 {
+            e.start_point.col + p.col
+        } else {
+            p.col
+        },
+    };
+    let by = e.start_byte;
+    Symbol {
+        start_byte: s.start_byte + by,
+        end_byte: s.end_byte + by,
+        start_line: s.start_line + e.start_point.row,
+        end_line: s.end_line + e.start_point.row,
+        start_point: at(s.start_point),
+        end_point: at(s.end_point),
+        name_range: s.name_range.map(|r| ByteRange {
+            start: r.start + by,
+            end: r.end + by,
+        }),
+        ..s
+    }
 }
 
 /// Recursively appends a symbol for every named outline-worthy node under
@@ -203,11 +297,7 @@ fn walk_decls(
         let misread = misread || tc.is_none_or(|t| depth == 0 && t.has_error());
         if c.named && is_outline_kind(lang, &c.kind, depth) {
             let (name, name_range) = symbol_name(lang, c, tc.filter(|_| !misread), src);
-            let (end_byte, end_point) = if lang == Lang::Markdown {
-                md_unit_end(c)
-            } else {
-                (c.end_byte, c.end_point)
-            };
+            let (end_byte, end_point) = unit_end(lang, c, src);
             out.push(Symbol {
                 kind: c.kind.clone(),
                 name,
@@ -238,6 +328,57 @@ fn last_line(lang: Lang, start_byte: usize, end_byte: usize, end_point: Point) -
     }
     end_point.row + 1
 }
+
+/// Where an outline block of `lang` ends, and its point: a Markdown unit
+/// as [`md_unit_end`] cuts it, a block of a language in
+/// [`ENDS_BEFORE_LINE_BREAKS`] at its last byte that is no line break, any
+/// other node at its own end. The region resolver cuts its candidates the
+/// same way, so a shifted block relocates to the span the outline listed.
+pub(crate) fn unit_end(lang: Lang, n: &Node, src: &[u8]) -> (usize, Point) {
+    if lang == Lang::Markdown {
+        return md_unit_end(n);
+    }
+    if !ENDS_BEFORE_LINE_BREAKS.contains(&lang) {
+        return (n.end_byte, n.end_point);
+    }
+    if n.end_byte > src.len() {
+        return (n.end_byte, n.end_point);
+    }
+    let mut end = n.end_byte;
+    while end > n.start_byte && matches!(src[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    if end == n.end_byte {
+        return (n.end_byte, n.end_point);
+    }
+    let breaks = src[end..n.end_byte].iter().filter(|&&b| b == b'\n').count();
+    let row = n.end_point.row - breaks;
+    let col = if breaks == 0 {
+        n.end_point.col - (n.end_byte - end)
+    } else {
+        end - src[..end]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1)
+    };
+    (end, Point { row, col })
+}
+
+/// The languages whose grammars give a block the line breaks after it. A
+/// block that owned them would make a whole-block replacement with no
+/// final line break join two lines, so each block ends before them.
+const ENDS_BEFORE_LINE_BREAKS: [Lang; 10] = [
+    Lang::Ruby,
+    Lang::Dockerfile,
+    Lang::Sql,
+    Lang::Ini,
+    Lang::Requirements,
+    Lang::Zsh,
+    Lang::PowerShell,
+    Lang::GoMod,
+    Lang::Proto,
+    Lang::Rst,
+];
 
 /// Where a Markdown unit ends, and its point. tree-sitter-md puts the next
 /// line's container prefix (a nested list's indent, a quote's `>`) in a
@@ -395,20 +536,58 @@ fn data_decl_kinds(lang: Lang) -> Option<&'static [&'static str]> {
         Lang::Xml | Lang::Html => &["element"],
         Lang::Css => &["rule_set"],
         Lang::Markdown => MD_BLOCK_KINDS,
+        Lang::Ini => &["section"],
+        Lang::Requirements => &["requirement"],
+        Lang::Sql => &["statement"],
+        Lang::Proto => &["message", "enum", "service", "rpc"],
+        Lang::Rst => &["section", "directive"],
+        Lang::Just => &[
+            "recipe",
+            "alias",
+            "assignment",
+            "export",
+            "import",
+            "module",
+            "setting",
+        ],
+        Lang::PowerShell => &[
+            "function_statement",
+            "class_statement",
+            "class_method_definition",
+            "class_property_definition",
+            "enum_statement",
+            "enum_member",
+        ],
         _ => return None,
     })
 }
 
 /// Whether a named node of `kind` at `depth` (0 = direct child of the root)
 /// belongs in `lang`'s outline. Data-format grammars use their fixed
-/// per-language kind set; every other grammar keeps the exact
-/// substring-based [`is_decl_kind`] behavior.
+/// per-language kind set; a Dockerfile lists every instruction and go.mod
+/// every directive and requirement line; Ruby lists its classes, modules and
+/// methods and Bash and zsh their functions, as the substring rule would
+/// also take a symbol (`simple_symbol`), a superclass, a `case` arm
+/// (`case_item`), a variable name, an expansion (`simple_expansion`) or a
+/// `local` or `export` line (`declaration_command`);
+/// every other grammar keeps the exact substring-based [`is_decl_kind`]
+/// behavior.
 fn is_outline_kind(lang: Lang, kind: &str, depth: usize) -> bool {
-    match data_decl_kinds(lang) {
-        Some(kinds) => {
-            kinds.contains(&kind) || (lang == Lang::Toml && kind == "pair" && depth == 0)
+    match (lang, data_decl_kinds(lang)) {
+        (_, Some(kinds)) => {
+            let top_pair = matches!((lang, kind), (Lang::Toml, "pair") | (Lang::Ini, "setting"));
+            kinds.contains(&kind) || (top_pair && depth == 0)
         }
-        None => is_decl_kind(kind),
+        (Lang::Dockerfile, None) => kind.ends_with("_instruction"),
+        (Lang::GoMod, None) => ["_directive", "_single", "_multi", "_spec"]
+            .iter()
+            .any(|end| kind.ends_with(end)),
+        (Lang::Ruby, None) => matches!(
+            kind,
+            "class" | "module" | "method" | "singleton_method" | "singleton_class"
+        ),
+        (Lang::Bash | Lang::Zsh, None) => kind == "function_definition",
+        (_, None) => is_decl_kind(kind),
     }
 }
 
@@ -456,6 +635,27 @@ fn symbol_name(
         ),
         // A Markdown block has no declared name.
         Lang::Markdown => (String::new(), None),
+        // `class << self` has no name field; it opens the object after `<<`.
+        Lang::Ruby if n.kind == "singleton_class" => {
+            let object = n
+                .children
+                .iter()
+                .skip_while(|c| c.kind != "<<")
+                .find(|c| c.named);
+            (
+                object.map(|o| node_text(o, src)).unwrap_or_default(),
+                object.map(at),
+            )
+        }
+        Lang::Dockerfile
+        | Lang::Sql
+        | Lang::Ini
+        | Lang::Requirements
+        | Lang::PowerShell
+        | Lang::GoMod
+        | Lang::Proto
+        | Lang::Rst
+        | Lang::Just => light_name(lang, n, src),
         _ => match tn {
             None => (decl_name(n, src), decl_name_node(n, src).map(at)),
             Some(_) if is_body_kind(&n.kind) => (String::new(), None),
@@ -473,6 +673,103 @@ fn symbol_name(
     };
     let range = range.filter(|_| !name.is_empty());
     (name, range)
+}
+
+/// The name of a block in a grammar named by a child of a fixed kind: a
+/// Dockerfile stage's alias (`FROM … AS build`), an INI section's title or
+/// a setting's key, a requirement's package, a PowerShell function, class or
+/// member name, a go.mod directive's first value (a require or replace line
+/// names itself; a block of them is unnamed, whatever comment opens it), a protobuf name, an RST
+/// section's title or a directive's type, or a justfile item's name.
+/// Empty when the block has none.
+fn light_name(lang: Lang, n: &Node, src: &[u8]) -> (String, Option<ByteRange>) {
+    let child = |kinds: &[&str]| n.children.iter().find(|c| kinds.contains(&c.kind.as_str()));
+    let found = match (lang, n.kind.as_str()) {
+        (Lang::Dockerfile, _) => child(&["image_alias"]),
+        (Lang::Sql, _) => return sql_statement_name(n, src),
+        (Lang::Ini, "section") => child(&["section_name"])
+            .and_then(|title| title.children.iter().find(|c| c.kind == "text")),
+        (Lang::Ini, _) => child(&["setting_name"]),
+        (Lang::Requirements, _) => child(&["package"]),
+        (Lang::PowerShell, "class_property_definition") => {
+            // A property is declared as `$Name`; its name is `Name`.
+            let Some(var) = child(&["variable"]) else {
+                return (String::new(), None);
+            };
+            let start = var.start_byte + usize::from(src.get(var.start_byte) == Some(&b'$'));
+            let range = ByteRange {
+                start,
+                end: var.end_byte,
+            };
+            return (slice_text(src, start, var.end_byte), Some(range));
+        }
+        (Lang::PowerShell, _) => child(&["function_name", "simple_name"]),
+        (Lang::GoMod, _) => n
+            .children
+            .iter()
+            .find(|c| c.named && c.kind != "comment")
+            .filter(|c| !c.kind.ends_with("_spec")),
+        (Lang::Proto, _) => child(&["message_name", "enum_name", "service_name", "rpc_name"]),
+        (Lang::Rst, "section") => child(&["title"]),
+        (Lang::Rst, _) => child(&["type"]),
+        (Lang::Just, _) => child(&["name"]),
+        _ => None,
+    };
+    node_name(found, src)
+}
+
+/// A SQL statement's name: the index `CREATE INDEX` makes, else the object
+/// it creates, changes or writes (the table of `CREATE TABLE users`,
+/// `INSERT INTO users`, `UPDATE users` or `DELETE FROM users`), else its
+/// leading keywords as written (`SELECT`).
+fn sql_statement_name(n: &Node, src: &[u8]) -> (String, Option<ByteRange>) {
+    let head = match n.children.iter().find(|c| c.named) {
+        Some(c) if !c.kind.starts_with("keyword_") => c,
+        _ => n,
+    };
+    fn of_kind<'n>(p: &'n Node, kind: &str) -> Option<&'n Node> {
+        p.children.iter().find(|c| c.kind == kind)
+    }
+    if head.kind == "create_index"
+        && let Some(index) = of_kind(head, "identifier")
+    {
+        return node_name(Some(index), src);
+    }
+    // UPDATE holds its table in a relation; DELETE in the FROM after it.
+    let object = of_kind(head, "object_reference")
+        .or_else(|| of_kind(head, "relation").and_then(|r| of_kind(r, "object_reference")))
+        .or_else(|| {
+            (head.kind == "delete")
+                .then(|| of_kind(n, "from"))
+                .flatten()
+                .and_then(|f| of_kind(f, "object_reference"))
+        });
+    if let Some(object) = object {
+        return node_name(Some(object), src);
+    }
+    let words: Vec<&Node> = head
+        .children
+        .iter()
+        .take_while(|c| c.kind.starts_with("keyword_"))
+        .collect();
+    match words.as_slice() {
+        [one] => node_name(Some(one), src),
+        _ => {
+            let text: Vec<String> = words.iter().map(|w| node_text(w, src)).collect();
+            (text.join(" "), None)
+        }
+    }
+}
+
+/// The text of `c` and its bytes; empty when there is no `c`.
+fn node_name(c: Option<&Node>, src: &[u8]) -> (String, Option<ByteRange>) {
+    c.map_or((String::new(), None), |c| {
+        let range = ByteRange {
+            start: c.start_byte,
+            end: c.end_byte,
+        };
+        (node_text(c, src), Some(range))
+    })
 }
 
 /// Whether a code node kind is the member body of a class, interface or
@@ -1402,11 +1699,13 @@ pub struct ParseDefect {
 
 /// Walks a parsed file and reports every ERROR-kind or MISSING node as a
 /// [`ParseDefect`] with 1-based line/col and byte range. A clean parse
-/// reports none.
+/// reports none. A component file's scripts and styles, parsed with their
+/// own grammars, are walked too, at their bytes in the whole file.
 ///
 /// The grammar-free text fallback ALWAYS parses losslessly — every byte
 /// lands in a line node — so it can never produce a defect and this returns
-/// empty for it without walking. This mirrors the edit parse-floor: the same
+/// empty for it without walking; so does a justfile, which bage's own parser
+/// reads with no notion of a syntax error. This mirrors the edit parse-floor: the same
 /// ERROR/MISSING signal gates an edit and is what diagnose surfaces.
 pub fn parse_health(opened: &OpenedFile) -> Vec<ParseDefect> {
     let mut out = Vec::new();
@@ -1416,23 +1715,31 @@ pub fn parse_health(opened: &OpenedFile) -> Vec<ParseDefect> {
         return out;
     }
     let li = LineIndex::new(&opened.tree.source);
-    opened.tree.root.walk(&mut |n| {
-        let kind = if n.kind == "ERROR" {
-            "ERROR"
-        } else if n.missing {
-            "MISSING"
-        } else {
-            return;
-        };
-        let (line, col) = li.position_for_byte(n.start_byte);
-        out.push(ParseDefect {
-            kind: kind.to_string(),
-            line,
-            col: col + 1,
-            start_byte: n.start_byte,
-            end_byte: n.end_byte,
+    let regions = opened
+        .tree
+        .embedded()
+        .iter()
+        .map(|e| (&e.tree.root, e.start_byte));
+    for (root, by) in std::iter::once((&opened.tree.root, 0)).chain(regions) {
+        root.walk(&mut |n| {
+            let kind = if n.kind == "ERROR" {
+                "ERROR"
+            } else if n.missing {
+                "MISSING"
+            } else {
+                return;
+            };
+            let (line, col) = li.position_for_byte(n.start_byte + by);
+            out.push(ParseDefect {
+                kind: kind.to_string(),
+                line,
+                col: col + 1,
+                start_byte: n.start_byte + by,
+                end_byte: n.end_byte + by,
+            });
         });
-    });
+    }
+    out.sort_by_key(|d| d.start_byte);
     out
 }
 
@@ -1445,6 +1752,584 @@ mod tests {
         let p = dir.path().join(name);
         std::fs::write(&p, content).unwrap();
         p.to_string_lossy().into_owned()
+    }
+
+    /// The outline of a file under `testdata/grammars`, as (kind, name,
+    /// start byte, end byte).
+    fn grammar_outline(name: &str) -> Vec<(String, String, usize, usize)> {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/grammars/");
+        let opened = open_file(&format!("{path}{name}")).unwrap();
+        outline(&opened.tree, opened.lang)
+            .into_iter()
+            .map(|s| (s.kind, s.name, s.start_byte, s.end_byte))
+            .collect()
+    }
+
+    /// `want` as owned rows, to compare with [`grammar_outline`].
+    fn rows(want: &[(&str, &str, usize, usize)]) -> Vec<(String, String, usize, usize)> {
+        want.iter()
+            .map(|&(k, n, s, e)| (k.to_string(), n.to_string(), s, e))
+            .collect()
+    }
+
+    /// A Ruby module, class and its methods, named by the grammar's `name`
+    /// field. A superclass and a class variable are no blocks.
+    #[test]
+    fn ruby_lists_modules_classes_and_methods() {
+        assert_eq!(
+            grammar_outline("greeter.rb"),
+            rows(&[
+                ("module", "Greetings", 13, 228),
+                ("class", "Greeter", 32, 224),
+                ("method", "initialize", 74, 121),
+                ("singleton_method", "build", 127, 171),
+                ("method", "greet", 177, 218),
+            ])
+        );
+    }
+
+    /// A Podfile is a list of top-level calls: Ruby declares nothing in it,
+    /// so its outline is empty and an agent edits it by lines.
+    #[test]
+    fn a_flat_podfile_has_no_blocks() {
+        assert_eq!(grammar_outline("Podfile"), rows(&[]));
+    }
+
+    /// Each Dockerfile instruction is a block; a `FROM … AS name` is named by
+    /// its stage name.
+    #[test]
+    fn dockerfile_lists_each_instruction_and_names_a_stage_by_its_alias() {
+        assert_eq!(
+            grammar_outline("Dockerfile"),
+            rows(&[
+                ("from_instruction", "build", 29, 52),
+                ("workdir_instruction", "", 53, 65),
+                ("copy_instruction", "", 66, 74),
+                ("run_instruction", "", 75, 100),
+                ("from_instruction", "", 102, 127),
+                ("copy_instruction", "", 128, 188),
+                ("entrypoint_instruction", "", 189, 207),
+            ])
+        );
+    }
+
+    /// Each SQL statement is a block: one that names a table is named by it,
+    /// any other by its first words.
+    #[test]
+    fn sql_lists_each_statement_named_by_its_object_or_first_words() {
+        assert_eq!(
+            grammar_outline("schema.sql"),
+            rows(&[
+                ("statement", "users", 26, 95),
+                ("statement", "users", 98, 144),
+                ("statement", "SELECT", 147, 186),
+            ])
+        );
+    }
+
+    /// An INI section, settings and all, is a block named by its title; a
+    /// setting before the first section is a block of its own. A block ends
+    /// at its last byte that is no line break.
+    #[test]
+    fn ini_lists_sections_and_top_level_settings() {
+        assert_eq!(
+            grammar_outline("config.ini"),
+            rows(&[
+                ("setting", "root", 14, 25),
+                ("section", "server", 27, 64),
+                ("section", "database", 66, 107),
+            ])
+        );
+    }
+
+    /// One block per requirement line, named by its package.
+    #[test]
+    fn requirements_lists_one_block_per_requirement() {
+        assert_eq!(
+            grammar_outline("requirements.txt"),
+            rows(&[
+                ("requirement", "requests", 24, 40),
+                ("requirement", "numpy", 41, 55),
+                ("requirement", "pyyaml", 56, 104),
+            ])
+        );
+    }
+
+    /// A zsh function in either form is a block named by the function; a
+    /// `case` arm and a variable are not blocks.
+    #[test]
+    fn zsh_lists_functions_in_both_forms() {
+        assert_eq!(
+            grammar_outline("functions.zsh"),
+            rows(&[
+                ("function_definition", "greet", 11, 41),
+                ("function_definition", "cdl", 43, 75),
+            ])
+        );
+    }
+
+    /// A PowerShell function, class and class member, each named by its
+    /// own name.
+    #[test]
+    fn powershell_lists_functions_classes_and_members() {
+        assert_eq!(
+            grammar_outline("tools.ps1"),
+            rows(&[
+                ("function_statement", "Get-Greeting", 9, 78),
+                ("class_statement", "Counter", 80, 170),
+                ("class_property_definition", "Count", 100, 115),
+                ("class_method_definition", "Increment", 120, 168),
+            ])
+        );
+    }
+
+    /// go.mod directives are blocks, and so is each line of a
+    /// `require (…)` or `replace` block, named by its module path. The
+    /// grammar gives most directives the line breaks after them; a block
+    /// ends before them.
+    #[test]
+    fn go_mod_lists_directives_and_one_block_per_requirement() {
+        assert_eq!(
+            grammar_outline("go.mod"),
+            rows(&[
+                ("module_directive", "example.com/app", 0, 22),
+                ("go_directive", "1.25.0", 24, 33),
+                ("require_directive_multi", "", 35, 110),
+                ("require_spec", "github.com/stretchr/testify", 46, 81),
+                ("require_spec", "golang.org/x/sync", 83, 108),
+                ("replace_directive_single", "", 112, 145),
+                ("replace_spec", "example.com/old", 120, 145),
+            ])
+        );
+    }
+
+    /// The outline of `src` opened as `path`, as (kind, name, start byte,
+    /// end byte).
+    fn outline_of(path: &str, src: &str) -> Vec<(String, String, usize, usize)> {
+        let opened = open_bytes(&Adapter::new(), path, src.as_bytes()).unwrap();
+        outline(&opened.tree, opened.lang)
+            .into_iter()
+            .map(|s| (s.kind, s.name, s.start_byte, s.end_byte))
+            .collect()
+    }
+
+    /// A comment on the first line inside `require (` or `replace (` does
+    /// not name the block.
+    #[test]
+    fn a_go_mod_block_is_not_named_by_a_comment_inside_it() {
+        let src = "module example.com/app\n\nrequire (\n\t// first\n\tgithub.com/a/b v1.0.0\n)\n\n\
+                   replace (\n\t// c\n\texample.com/old => ../old\n)\n";
+        let got = outline_of("go.mod", src);
+        let named: Vec<(&str, &str)> = got
+            .iter()
+            .map(|(k, n, _, _)| (k.as_str(), n.as_str()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("module_directive", "example.com/app"),
+                ("require_directive_multi", ""),
+                ("require_spec", "github.com/a/b"),
+                ("replace_directive_multi", ""),
+                ("replace_spec", "example.com/old"),
+            ]
+        );
+    }
+
+    /// A go.mod block listed without its line breaks is found again by its
+    /// hash after a line is added above it.
+    #[test]
+    fn a_go_mod_block_relocates_by_hash_after_a_shift() {
+        let src = "module example.com/app\n\ngo 1.25.0\n\nrequire example.com/x v1.0.0\n";
+        let opened = open_bytes(&Adapter::new(), "go.mod", src.as_bytes()).unwrap();
+        let b = read_blocks(&opened, false)
+            .into_iter()
+            .find(|b| b.kind == "go_directive")
+            .unwrap();
+        assert_eq!(&src[b.start_byte..b.end_byte], "go 1.25.0");
+        let added = "// a note\n";
+        let live = format!("{added}{src}");
+        let (s, e, st) =
+            region::resolve(&Adapter::new(), opened.lang, live.as_bytes(), &anchored(&b)).unwrap();
+        assert_eq!(st, region::ResolveStatus::Shifted);
+        assert_eq!(
+            (s, e),
+            (b.start_byte + added.len(), b.end_byte + added.len())
+        );
+    }
+
+    /// No block of the light languages ends in a line break: a whole-block
+    /// replacement then never joins two lines.
+    #[test]
+    fn light_language_blocks_end_before_their_line_breaks() {
+        for name in [
+            "greeter.rb",
+            "Dockerfile",
+            "schema.sql",
+            "config.ini",
+            "requirements.txt",
+            "functions.zsh",
+            "tools.ps1",
+            "go.mod",
+            "api.proto",
+            "guide.rst",
+        ] {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/grammars/");
+            let opened = open_file(&format!("{path}{name}")).unwrap();
+            let src = &opened.tree.source;
+            for s in outline(&opened.tree, opened.lang) {
+                let last = src[s.start_byte..s.end_byte].last().copied();
+                assert!(
+                    !matches!(last, Some(b'\n' | b'\r')),
+                    "{name}: {} {:?} ends in a line break",
+                    s.kind,
+                    s.name
+                );
+                let li = LineIndex::new(src);
+                assert_eq!(
+                    s.end_line,
+                    li.position_for_byte(s.end_byte).0,
+                    "{name}: {}",
+                    s.kind
+                );
+            }
+        }
+    }
+
+    /// UPDATE and DELETE are named by their table, as CREATE TABLE and
+    /// INSERT are; CREATE INDEX by the index it makes.
+    #[test]
+    fn sql_names_update_delete_and_create_index() {
+        let src = "UPDATE users SET name = 'x' WHERE id = 1;\n\
+                   DELETE FROM users WHERE id = 1;\n\
+                   CREATE INDEX idx_users_name ON users (name);\n\
+                   CREATE UNIQUE INDEX IF NOT EXISTS ix2 ON public.users (id);\n\
+                   SELECT id FROM users;\n";
+        let names: Vec<String> = outline_of("a.sql", src).into_iter().map(|r| r.1).collect();
+        assert_eq!(names, ["users", "users", "idx_users_name", "ix2", "SELECT"]);
+    }
+
+    /// `class << self` opens the object it names: the block is named by
+    /// it, never by a word in its body.
+    #[test]
+    fn a_ruby_singleton_class_is_named_by_the_object_it_opens() {
+        let src = "class Foo\n  class << self\n    private\n    def x; end\n  end\nend\n";
+        assert_eq!(
+            outline_of("a.rb", src),
+            rows(&[
+                ("class", "Foo", 0, 62),
+                ("singleton_class", "self", 12, 58),
+                ("method", "x", 42, 52),
+            ])
+        );
+    }
+
+    /// A Bash script lists its functions only: a declaration, an expansion
+    /// and a `case` arm are no blocks.
+    #[test]
+    fn bash_lists_functions_in_both_forms_and_nothing_else() {
+        assert_eq!(
+            grammar_outline("release.sh"),
+            rows(&[
+                ("function_definition", "log", 211, 284),
+                ("function_definition", "build", 286, 452),
+                ("function_definition", "ship", 454, 635),
+            ])
+        );
+    }
+
+    /// A HAProxy `.cfg` is no INI file: it opens as text, with no defects.
+    #[test]
+    fn a_cfg_file_that_is_not_ini_opens_as_text() {
+        let src = b"global\n    log 127.0.0.1 local0\n\nfrontend web\n    bind *:80\n";
+        let opened = open_bytes(&Adapter::new(), "haproxy.cfg", src).unwrap();
+        assert_eq!(opened.lang, Lang::Text);
+        assert!(parse_health(&opened).is_empty());
+        assert_eq!(outline(&opened.tree, opened.lang).len(), 5);
+    }
+
+    /// A component script whose `type` is no JavaScript type (JSON-LD, a
+    /// template) is one block: nothing parses inside it.
+    #[test]
+    fn a_component_script_of_another_type_stays_one_block() {
+        let src = "<script type=\"application/ld+json\">\n{\"a\": 1}\n</script>\n\n\
+                   <script type=\"module\">\nconst a = 1\n</script>\n\n\
+                   <script type=\"Text/JavaScript\">\nconst b = 2\n</script>\n";
+        for path in ["A.vue", "A.svelte", "A.astro"] {
+            let opened = open_bytes(&Adapter::new(), path, src.as_bytes()).unwrap();
+            assert_eq!(parse_health(&opened), Vec::new(), "{path}");
+            let kinds: Vec<(String, String)> = outline(&opened.tree, opened.lang)
+                .into_iter()
+                .map(|s| (s.kind, s.name))
+                .collect();
+            let declared: Vec<&str> = kinds
+                .iter()
+                .filter(|(k, _)| k == "lexical_declaration")
+                .map(|(_, n)| n.as_str())
+                .collect();
+            assert_eq!(declared, ["a", "b"], "{path}: {kinds:?}");
+            assert_eq!(opened.tree.embedded().len(), 2, "{path}");
+        }
+    }
+
+    /// A protobuf message, enum, service and rpc, each named by its name.
+    #[test]
+    fn proto_lists_messages_enums_services_and_rpcs() {
+        assert_eq!(
+            grammar_outline("api.proto"),
+            rows(&[
+                ("message", "User", 41, 93),
+                ("enum", "Role", 95, 150),
+                ("service", "Users", 152, 205),
+                ("rpc", "GetUser", 170, 203),
+            ])
+        );
+    }
+
+    /// An RST section title and a directive are blocks: a title is named by
+    /// its text, a directive by its type.
+    #[test]
+    fn rst_lists_section_titles_and_directives() {
+        assert_eq!(
+            grammar_outline("guide.rst"),
+            rows(&[
+                ("section", "Guide", 0, 11),
+                ("directive", "note", 25, 51),
+                ("section", "Install", 53, 68),
+                ("directive", "code-block", 70, 111),
+            ])
+        );
+    }
+
+    /// A justfile's items with exact ranges: a recipe takes the comment and
+    /// attribute lines directly above it and ends on its last body line, a
+    /// blank line inside its body included; an assignment ends on the line
+    /// that closes its string; a comment above a blank line belongs to
+    /// nothing.
+    #[test]
+    fn justfile_lists_recipes_assignments_and_directives() {
+        assert_eq!(
+            grammar_outline("justfile"),
+            rows(&[
+                ("setting", "shell", 31, 59),
+                ("setting", "dotenv-load", 60, 75),
+                ("import", "local.just", 77, 97),
+                ("module", "deploy", 98, 125),
+                ("alias", "b", 127, 143),
+                ("export", "RUST_LOG", 145, 170),
+                ("assignment", "version", 171, 203),
+                ("assignment", "banner", 204, 236),
+                ("recipe", "build", 238, 385),
+                ("recipe", "fmt", 387, 406),
+                ("recipe", "_cleanup", 408, 466),
+            ])
+        );
+    }
+
+    /// `testdata/grammars/upstream.just` is the justfile of the just project
+    /// (https://github.com/casey/just, commit 62784c2a), licensed CC0-1.0.
+    /// Every recipe takes its attribute line, and the one multi-line string
+    /// is one assignment.
+    #[test]
+    fn a_real_justfile_lists_every_recipe_alias_and_assignment() {
+        assert_eq!(
+            grammar_outline("upstream.just"),
+            rows(&[
+                ("alias", "t", 158, 173),
+                ("recipe", "watch", 175, 253),
+                ("recipe", "test", 255, 320),
+                ("recipe", "check", 322, 390),
+                ("recipe", "ci", 392, 573),
+                ("recipe", "run", 575, 608),
+                ("recipe", "filter", 610, 736),
+                ("recipe", "build", 738, 775),
+                ("recipe", "fmt", 777, 815),
+                ("recipe", "shellcheck", 817, 873),
+                ("recipe", "man", 875, 944),
+                ("recipe", "view-man", 946, 991),
+                ("recipe", "doc", 993, 1037),
+                ("recipe", "update-changelog", 1039, 1183),
+                ("recipe", "update-contributors", 1185, 1257),
+                ("recipe", "action-versions", 1259, 1331),
+                ("recipe", "outdated", 1333, 1379),
+                ("recipe", "unused", 1381, 1440),
+                ("recipe", "publish", 1442, 1903),
+                ("recipe", "readme-version-notes", 1905, 1982),
+                ("recipe", "done", 1984, 2262),
+                ("recipe", "install", 2264, 2342),
+                ("recipe", "install-dev-deps", 2344, 2603),
+                ("recipe", "clippy", 2605, 2742),
+                ("recipe", "forbid", 2744, 2783),
+                ("recipe", "replace", 2785, 2850),
+                ("recipe", "test-quine", 2852, 2901),
+                ("recipe", "quine", 2903, 3195),
+                ("assignment", "quine-text", 3197, 3471),
+                ("recipe", "build-book", 3473, 3584),
+                ("recipe", "print-readme-constants-table", 3586, 3690),
+                ("recipe", "polyglot", 3692, 3772),
+                ("recipe", "_python", 3774, 3837),
+                ("recipe", "_js", 3839, 3909),
+                ("recipe", "_perl", 3911, 3972),
+                ("recipe", "_sh", 3974, 4048),
+                ("recipe", "_nu", 4050, 4181),
+                ("recipe", "_ruby", 4183, 4237),
+                ("recipe", "pwd", 4239, 4348),
+                ("recipe", "test-release-workflow", 4350, 4502),
+                ("recipe", "test-completions", 4504, 4927),
+                ("recipe", "rule124", 4929, 4985),
+            ])
+        );
+    }
+
+    /// A recipe at the end of a file with no final line break ends on its
+    /// last byte, and CRLF line breaks stay outside every item.
+    #[test]
+    fn justfile_items_end_before_crlf_and_at_eof() {
+        let just = Lang::from_name("just").expect("just is registered");
+        let src = b"x := '1'\r\n\r\nbuild:\r\n  cargo build\r\n\r\nrun: build\n  cargo run";
+        let opened = open_bytes(&Adapter::new(), "justfile", src).unwrap();
+        assert_eq!(opened.lang, just);
+        let got: Vec<_> = outline(&opened.tree, just)
+            .into_iter()
+            .map(|s| {
+                (
+                    s.kind,
+                    s.name,
+                    s.start_byte,
+                    s.end_byte,
+                    s.start_line,
+                    s.end_line,
+                )
+            })
+            .collect();
+        let want = [
+            ("assignment", "x", 0, 8, 1, 1),
+            ("recipe", "build", 12, 33, 3, 4),
+            ("recipe", "run", 37, 59, 6, 7),
+        ];
+        let want: Vec<_> = want
+            .iter()
+            .map(|&(k, n, s, e, sl, el)| (k.to_string(), n.to_string(), s, e, sl, el))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    /// A Svelte component: its script, each top-level piece of markup and
+    /// its style are blocks, and the TypeScript script's declarations and
+    /// the style's rules are blocks inside them, at their bytes in the whole
+    /// file.
+    #[test]
+    fn svelte_lists_script_markup_and_style_with_their_inner_blocks() {
+        assert_eq!(
+            grammar_outline("Counter.svelte"),
+            rows(&[
+                ("script_element", "script", 0, 184),
+                ("lexical_declaration", "count", 20, 42),
+                ("function_declaration", "increment", 45, 90),
+                ("class_declaration", "Greeter", 93, 174),
+                ("class_body", "", 107, 174),
+                ("method_definition", "greet", 111, 171),
+                ("element", "h1", 186, 231),
+                ("element", "button", 232, 290),
+                ("if_statement", "", 292, 336),
+                ("style_element", "style", 338, 428),
+                ("rule_set", "h1", 347, 378),
+                ("rule_set", "button:hover", 381, 419),
+            ])
+        );
+    }
+
+    /// A Vue single-file component: script setup in TypeScript, template and
+    /// scoped style, with the script's declarations and the style's rules
+    /// inside them.
+    #[test]
+    fn vue_lists_script_template_and_style_with_their_inner_blocks() {
+        assert_eq!(
+            grammar_outline("Counter.vue"),
+            rows(&[
+                ("script_element", "script", 0, 194),
+                ("lexical_declaration", "props", 63, 110),
+                ("lexical_declaration", "count", 111, 132),
+                ("function_declaration", "increment", 134, 184),
+                ("template_element", "template", 196, 351),
+                ("style_element", "style", 353, 436),
+                ("rule_set", ".counter", 368, 397),
+                ("rule_set", ".counter h2", 399, 427),
+            ])
+        );
+    }
+
+    /// An Astro page: its frontmatter is TypeScript, its markup is a block,
+    /// and a script and a style inside the markup are blocks with their own
+    /// inner blocks.
+    #[test]
+    fn astro_lists_frontmatter_markup_script_and_style_with_their_inner_blocks() {
+        assert_eq!(
+            grammar_outline("page.astro"),
+            rows(&[
+                ("frontmatter", "", 0, 147),
+                ("interface_declaration", "Props", 4, 40),
+                ("interface_body", "", 20, 40),
+                ("lexical_declaration", "", 42, 72),
+                ("function_declaration", "shout", 74, 143),
+                ("element", "html", 149, 538),
+                ("script_element", "script", 295, 455),
+                ("function_declaration", "greet", 310, 367),
+                ("style_element", "style", 460, 520),
+                ("rule_set", "h1", 474, 507),
+            ])
+        );
+    }
+
+    /// A style or script in a language bage does not parse inside a
+    /// component stays one block with nothing listed inside it.
+    #[test]
+    fn a_component_style_in_another_language_stays_one_block() {
+        let src = "<script lang=\"coffee\">\nsquare = (x) -> x * x\n</script>\n\n\
+                   <style lang=\"scss\">\n.a { .b { color: red; } }\n</style>\n";
+        let vue = Lang::from_name("vue").expect("vue is registered");
+        let opened = open_bytes(&Adapter::new(), "A.vue", src.as_bytes()).unwrap();
+        assert_eq!(opened.lang, vue);
+        let got: Vec<_> = outline(&opened.tree, vue)
+            .into_iter()
+            .map(|s| (s.kind, s.start_byte, s.end_byte))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("script_element".to_string(), 0, 54),
+                ("style_element".to_string(), 56, 110),
+            ]
+        );
+    }
+
+    /// An inner block anchored by its listed span and hash is found again
+    /// by its hash after bytes are added before it.
+    #[test]
+    fn a_component_inner_block_relocates_by_hash_after_a_shift() {
+        let cases = [
+            ("Counter.svelte", "increment", "<script"),
+            ("Counter.vue", "increment", "<script"),
+            ("page.astro", "greet", "    <button"),
+        ];
+        let p = Adapter::new();
+        for (name, block, before) in cases {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/grammars/");
+            let opened = open_file(&format!("{path}{name}")).unwrap();
+            let src = String::from_utf8(opened.tree.source.clone()).unwrap();
+            let b = read_blocks(&opened, false)
+                .into_iter()
+                .find(|b| b.kind == "function_declaration" && b.name == block)
+                .unwrap_or_else(|| panic!("{name}: no {block}"));
+            let at = src.find(before).unwrap();
+            let added = "<!-- moved -->\n";
+            let live = format!("{}{added}{}", &src[..at], &src[at..]);
+            let (s, e, st) = region::resolve(&p, opened.lang, live.as_bytes(), &anchored(&b))
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert_eq!(st, region::ResolveStatus::Shifted, "{name}");
+            let shift = added.len();
+            assert_eq!((s, e), (b.start_byte + shift, b.end_byte + shift), "{name}");
+        }
     }
 
     #[test]

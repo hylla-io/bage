@@ -1,0 +1,4 @@
+# Runtime dependencies.
+requests==2.32.3
+numpy>=1.26,<3
+pyyaml[libyaml]==6.0.2 ; python_version >= "3.9"

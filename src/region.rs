@@ -227,7 +227,7 @@ pub fn resolve(
         path: r.path.clone(),
         source: e,
     })?;
-    let matches = match_nodes(&tree.root, live, &r.region_hash, lang);
+    let matches = match_nodes(&tree, live, &r.region_hash, lang);
     match matches.len() {
         1 => Ok((matches[0].start, matches[0].end, ResolveStatus::Shifted)),
         0 => Err(ResolveError::Conflict {
@@ -264,32 +264,37 @@ fn checked_range(r: &Region) -> Result<(usize, usize), ResolveError> {
 /// only-child commonly share a span, and counting that span twice would
 /// falsely report Ambiguous, so spans are de-duplicated.
 ///
-/// A Markdown candidate is the node's span cut the way the outline cuts it
-/// ([`crate::inspect::md_unit_end`]): a host echoes the listed span's hash,
+/// A candidate is the node's span cut the way the outline cuts it
+/// ([`crate::inspect::unit_end`]): a block of a language whose blocks end
+/// before their line breaks is a candidate without them. For Markdown: a
+/// host echoes the listed span's hash,
 /// and the raw node can also own the next line's container prefix. The
 /// normalized hash drops a trailing indent, so the raw node would match and a
 /// replacement would eat the indent; a trailing `>` hashes differently, so a
 /// moved unit would read as a conflict. Only the cut span is a candidate, so
 /// it and its raw node never count as twins.
-fn match_nodes(root: &crate::parser::Node, src: &[u8], want: &str, lang: Lang) -> Vec<ByteRange> {
+///
+/// A component file's scripts and styles, parsed with their own grammars,
+/// are walked too, each node at its bytes in the whole file.
+fn match_nodes(tree: &crate::parser::Tree, src: &[u8], want: &str, lang: Lang) -> Vec<ByteRange> {
     let mut matches = Vec::new();
     let mut seen: HashSet<ByteRange> = HashSet::new();
-    root.walk(&mut |n| {
-        let end = if lang == Lang::Markdown {
-            crate::inspect::md_unit_end(n).0
-        } else {
-            n.end_byte
-        };
-        if end <= src.len() && n.start_byte <= end && hash_region(src, n.start_byte, end) == want {
-            let br = ByteRange {
-                start: n.start_byte,
-                end,
-            };
-            if seen.insert(br) {
-                matches.push(br);
+    let regions = tree
+        .embedded()
+        .iter()
+        .map(|e| (&e.tree.root, e.start_byte, e.lang));
+    for (root, by, lang) in std::iter::once((&tree.root, 0, lang)).chain(regions) {
+        root.walk(&mut |n| {
+            let end = by + crate::inspect::unit_end(lang, n, src.get(by..).unwrap_or_default()).0;
+            let start = by + n.start_byte;
+            if end <= src.len() && start <= end && hash_region(src, start, end) == want {
+                let br = ByteRange { start, end };
+                if seen.insert(br) {
+                    matches.push(br);
+                }
             }
-        }
-    });
+        });
+    }
     matches
 }
 
