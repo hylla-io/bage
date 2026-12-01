@@ -17,6 +17,7 @@ pub mod hashing;
 pub mod inspect;
 pub mod lsp;
 mod lsp_trace;
+pub mod markdown;
 pub mod normalize;
 pub mod parser;
 pub mod region;

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
 use tree_sitter as ts;
 
 mod just;
@@ -309,7 +310,7 @@ pub struct Point {
 }
 
 /// A half-open `[start, end)` span of byte offsets within a source file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ByteRange {
     /// Inclusive starting byte offset.
     pub start: usize,
