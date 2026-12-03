@@ -1249,6 +1249,43 @@ pub enum LspError {
         /// The last not-ready error observed.
         last: String,
     },
+    /// A batch call gave this ask up unanswered because the server went
+    /// silent: another ask of the same batch ran out its `query_deadline`
+    /// with no answer while the server was ready, and the server had
+    /// answered nothing sent at or after that ask's last request. Waiting
+    /// longer would only make every later ask run out its own deadline in
+    /// turn. A server that answers in arrival order and is stuck on one
+    /// request past its deadline is judged silent too, so this ask might have
+    /// been answered had the batch waited.
+    ///
+    /// The ask that ran out keeps its own [`LspError::QueryDeadline`], here
+    /// as `cause`. Every ask not yet sent, waiting to be sent again, or still
+    /// in flight ends with this; each request still in flight was cancelled
+    /// with `$/cancelRequest`. Not fatal to the transport: every cancel was
+    /// written, so the connection is still open, and whether to ask the
+    /// server again is the caller's choice. When a cancel cannot be written,
+    /// these asks get that transport error instead.
+    ///
+    /// The batch ends about one `query_deadline` after the server's last
+    /// answer when `call_timeout` is at least `query_deadline`; up to
+    /// `query_deadline` + `call_timeout` + `query_retry` after it when a
+    /// shorter `call_timeout` retries first; up to two `query_deadline`s
+    /// when the batch must first change the text of an open document.
+    #[error(
+        "lsp: {method} {path:?}: not answered: the batch stopped when the server stayed silent: {cause}"
+    )]
+    BatchStopped {
+        /// The request method.
+        method: String,
+        /// The file the query targeted.
+        path: String,
+        /// Whether this ask's request was ever written to the server.
+        sent: bool,
+        /// The index, in the batch, of the ask whose deadline stopped it.
+        at: usize,
+        /// That ask's own outcome, a [`LspError::QueryDeadline`].
+        cause: Box<LspError>,
+    },
     /// A code-navigation query found no moment, within its deadline, when
     /// the server was ready from question to answer: every declared
     /// [`ReadySignal`] held when it was asked AND when it answered, with no
@@ -2513,6 +2550,10 @@ fn read_frame(r: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
 /// one (post-barrier), so `diagnostics` never counts clears or guesses versions.
 const BARRIER_METHOD: &str = "$/bage/barrier";
 
+/// LSP's notification asking a server to stop work on a request it has not
+/// answered; it still answers, with a result or `RequestCancelled`.
+const CANCEL_REQUEST_METHOD: &str = "$/cancelRequest";
+
 /// A message routed from [`read_loop`] to [`Client::diagnostics`] over the
 /// bounded diagnostics channel, in strict server FIFO order.
 enum DiagMsg {
@@ -3594,6 +3635,31 @@ impl Client {
     /// already holds waits until nothing is outstanding or due a retry, so no
     /// earlier question is answered — or retried — against text it did not
     /// ask about.
+    ///
+    /// A server that stays silent stops the batch. When an ask's request
+    /// runs out its `call_timeout` past the ask's `query_deadline`, the
+    /// server is ready, and no response has come to any request sent at or
+    /// after it, the server is taken to have stopped answering: that ask
+    /// ends as [`LspError::QueryDeadline`]; every request still in flight is
+    /// cancelled and removed from `pending`; and every ask not finished ends
+    /// as [`LspError::BatchStopped`], or with the transport error when a
+    /// cancel cannot be written. Without this, each window of a silent but
+    /// ready server would wait out a whole deadline in turn. A refusal is an
+    /// answer, and an ask the server skips while answering later ones leaves
+    /// it plainly alive, so neither stops anything. Silence while the server
+    /// is not ready stops nothing: the not-ready deadlines judge it.
+    ///
+    /// The rule judges by request id, not by time. A server that answers in
+    /// arrival order and is stuck on one request past its deadline stops the
+    /// batch too: the asks behind that request end as `BatchStopped` where
+    /// they would have been answered later.
+    ///
+    /// The batch ends about one `query_deadline` after the server's last
+    /// answer when `call_timeout` is at least `query_deadline`. A shorter
+    /// `call_timeout` retries an ask first, so the end comes up to
+    /// `query_deadline` + `call_timeout` + `query_retry` after that answer.
+    /// A batch that must first change the text of an open document waits for
+    /// its window to empty, so it can take up to two `query_deadline`s.
     fn query_many(
         &mut self,
         method: &str,
@@ -3618,6 +3684,10 @@ impl Client {
         let signalled = !lock(&self.status).signals.is_empty();
         // Since when the declared signals have not held, while they do not.
         let mut unready_since: Option<Instant> = None;
+        // The newest request id any response to this batch answered. Ids
+        // rise with each send, so an ask whose last request id is above it
+        // has seen the server answer nothing sent since.
+        let mut newest_answered: Option<u64> = None;
         let mut next = 0;
         loop {
             // Fill the window: a due retry first, then the next unsent ask.
@@ -3683,8 +3753,13 @@ impl Client {
                 at.saturating_duration_since(Instant::now())
             });
             // `None` is an answer given while the server was not ready
-            // throughout.
-            let failed: Vec<(usize, Option<LspError>)> = match rx.recv_timeout(wait) {
+            // throughout. The id is the request that ran out its
+            // `call_timeout`, for an ask that did.
+            let received = rx.recv_timeout(wait);
+            if let Ok((id, _, _)) = &received {
+                newest_answered = newest_answered.max(Some(*id));
+            }
+            let mut failed: Vec<(usize, Option<LspError>, Option<u64>)> = match received {
                 Ok((id, outcome, answered)) => match outstanding.remove(&id) {
                     Some((idx, _, asked)) => {
                         request_context.remove(&id);
@@ -3719,8 +3794,8 @@ impl Client {
                                     answers[idx] = Some(Ok(v));
                                     Vec::new()
                                 }
-                                Ok(_) => vec![(idx, None)],
-                                Err(e) => vec![(idx, Some(e))],
+                                Ok(_) => vec![(idx, None, None)],
+                                Err(e) => vec![(idx, Some(e), None)],
                             },
                         }
                     }
@@ -3745,20 +3820,30 @@ impl Client {
                                 request
                             });
                             emit_trace(event);
-                            outstanding.remove(&id).map(|entry| (entry, request))
+                            outstanding.remove(&id).map(|entry| (id, entry, request))
                         })
-                        .map(|((idx, _, _), request)| {
+                        .map(|(id, (idx, _, _), request)| {
                             let e = LspError::Timeout {
                                 method: method.to_string(),
                                 after: self.call_timeout,
                                 request,
                             };
-                            (idx, Some(e))
+                            (idx, Some(e), Some(id))
                         })
                         .collect()
                 }
             };
-            for (idx, e) in failed {
+            // In ask order, so the first ask to find the server silent is the
+            // one that stops the batch.
+            failed.sort_by_key(|(idx, _, _)| *idx);
+            // (request id, ask index) of each request the stop cancels.
+            let mut cancelled: Vec<(u64, usize)> = Vec::new();
+            // The ask whose deadline stopped the batch, and why it ran out.
+            let mut stopped: Option<(usize, String)> = None;
+            // A server that is not ready may be silent while it loads; the
+            // not-ready deadlines below judge that, not the stop.
+            let ready = !self.is_unready();
+            for (idx, e, ran_out) in failed {
                 let e = match e {
                     Some(e) if is_fatal_transport(&e) => {
                         answers[idx] = Some(Err(e));
@@ -3768,7 +3853,20 @@ impl Client {
                 };
                 let started = first_sent[idx].unwrap_or_else(Instant::now);
                 let past = Instant::now() > started + self.query_deadline;
+                let silent = ran_out.is_some_and(|id| newest_answered < Some(id));
+                let after_stop = stopped.is_some();
                 match e {
+                    Some(e) if past && silent && ready && !after_stop => {
+                        stopped = Some((idx, e.to_string()));
+                    }
+                    // Ran out in the same instant as the ask that stopped the
+                    // batch, with nothing newer answered: still in flight
+                    // when it stopped. One the server answered past keeps
+                    // its own deadline below.
+                    Some(_) if after_stop && (!past || silent) => match ran_out {
+                        Some(id) => cancelled.push((id, idx)),
+                        None => retries.push((Instant::now(), idx)),
+                    },
                     Some(e) if past => {
                         answers[idx] = Some(Err(LspError::QueryDeadline {
                             method: method.to_string(),
@@ -3786,6 +3884,51 @@ impl Client {
                     // that is the pause.
                     None => retries.push((Instant::now(), idx)),
                 }
+            }
+            if let Some((at, last)) = stopped {
+                let ran_out = || LspError::QueryDeadline {
+                    method: method.to_string(),
+                    path: asks[at].path.to_string(),
+                    after: self.query_deadline,
+                    last: last.clone(),
+                };
+                let stop = |idx: usize| LspError::BatchStopped {
+                    method: method.to_string(),
+                    path: asks[idx].path.to_string(),
+                    sent: first_sent[idx].is_some(),
+                    at,
+                    cause: Box::new(ran_out()),
+                };
+                answers[at] = Some(Err(ran_out()));
+                // The server may still be working on what is in flight:
+                // cancel it rather than wait out another `call_timeout`.
+                for (id, (idx, _, _)) in outstanding.drain() {
+                    lock(&self.pending).remove(&id);
+                    request_context.remove(&id);
+                    let event = lock(&self.trace).discard(id);
+                    emit_trace(event);
+                    cancelled.push((id, idx));
+                }
+                // A cancel that cannot be written means the connection is
+                // gone: that, not the stop, is what the caller must act on,
+                // for every ask the batch did not finish.
+                let gone = cancelled.iter().find_map(|(id, _)| {
+                    match self.notify(CANCEL_REQUEST_METHOD, json!({ "id": id })) {
+                        Ok(()) => None,
+                        Err(LspError::Io(e)) => Some(e),
+                        Err(e) => Some(io::Error::other(e.to_string())),
+                    }
+                });
+                let end = |idx: usize| match &gone {
+                    Some(e) => LspError::Io(io::Error::new(e.kind(), e.to_string())),
+                    None => stop(idx),
+                };
+                let unfinished = cancelled.iter().map(|(_, idx)| *idx);
+                let unfinished = unfinished.chain(retries.drain(..).map(|(_, idx)| idx));
+                for idx in unfinished.chain(next..asks.len()).collect::<Vec<_>>() {
+                    answers[idx] = Some(Err(end(idx)));
+                }
+                break;
             }
             if !self.is_unready() {
                 unready_since = None;
@@ -4405,6 +4548,25 @@ impl Client {
     /// already open waits until every earlier request is answered, so no
     /// answer is given against text its query did not name. `in_flight` of
     /// one is the single call, one query after another.
+    ///
+    /// A server that goes silent stops the batch: once one query runs out its
+    /// `query_deadline` unanswered while the server is ready and has
+    /// answered nothing sent at or after that query's request, that query gets
+    /// [`LspError::QueryDeadline`]; every query still in flight is cancelled
+    /// with `$/cancelRequest`, and each of those, any due a retry and every
+    /// query not yet sent get [`LspError::BatchStopped`] at once, or the
+    /// transport error when a cancel cannot be written. A query the server
+    /// keeps refusing, or leaves unanswered while it answers the others,
+    /// ends alone and stops nothing. A server that answers in arrival order
+    /// and is stuck on one request past its deadline does stop the batch:
+    /// the queries behind that request get `BatchStopped` where they would
+    /// have been answered later.
+    ///
+    /// The batch ends about one `query_deadline` after the server's last
+    /// answer when `call_timeout` is at least `query_deadline`; up to
+    /// `query_deadline` + `call_timeout` + `query_retry` after it when a
+    /// shorter `call_timeout` retries first; up to two `query_deadline`s
+    /// when the batch must first change the text of an open document.
     pub fn prepare_call_hierarchy_many(
         &mut self,
         queries: &[PositionQuery<'_>],
@@ -4446,6 +4608,25 @@ impl Client {
     /// gives for that target. Answers are matched to targets by request id,
     /// whatever order the server sends them in. `in_flight` of one is the
     /// single call, one target after another.
+    ///
+    /// A server that goes silent stops the batch: once one target runs out its
+    /// `query_deadline` unanswered while the server is ready and has
+    /// answered nothing sent at or after that target's request, that target gets
+    /// [`LspError::QueryDeadline`]; every target still in flight is cancelled
+    /// with `$/cancelRequest`, and each of those, any due a retry and every
+    /// target not yet sent get [`LspError::BatchStopped`] at once, or the
+    /// transport error when a cancel cannot be written. A target the server
+    /// keeps refusing, or leaves unanswered while it answers the others,
+    /// ends alone and stops nothing. A server that answers in arrival order
+    /// and is stuck on one request past its deadline does stop the batch:
+    /// the targets behind that request get `BatchStopped` where they would
+    /// have been answered later.
+    ///
+    /// The batch ends about one `query_deadline` after the server's last
+    /// answer when `call_timeout` is at least `query_deadline`; up to
+    /// `query_deadline` + `call_timeout` + `query_retry` after it when a
+    /// shorter `call_timeout` retries first; up to two `query_deadline`s
+    /// when the batch must first change the text of an open document.
     pub fn outgoing_calls_many(
         &mut self,
         targets: &[CallTarget],
@@ -4478,6 +4659,25 @@ impl Client {
     /// request goes out; a query that would change the text of a document
     /// already open waits until every earlier request is answered.
     /// `in_flight` of one is the single call, one query after another.
+    ///
+    /// A server that goes silent stops the batch: once one query runs out its
+    /// `query_deadline` unanswered while the server is ready and has
+    /// answered nothing sent at or after that query's request, that query gets
+    /// [`LspError::QueryDeadline`]; every query still in flight is cancelled
+    /// with `$/cancelRequest`, and each of those, any due a retry and every
+    /// query not yet sent get [`LspError::BatchStopped`] at once, or the
+    /// transport error when a cancel cannot be written. A query the server
+    /// keeps refusing, or leaves unanswered while it answers the others,
+    /// ends alone and stops nothing. A server that answers in arrival order
+    /// and is stuck on one request past its deadline does stop the batch:
+    /// the queries behind that request get `BatchStopped` where they would
+    /// have been answered later.
+    ///
+    /// The batch ends about one `query_deadline` after the server's last
+    /// answer when `call_timeout` is at least `query_deadline`; up to
+    /// `query_deadline` + `call_timeout` + `query_retry` after it when a
+    /// shorter `call_timeout` retries first; up to two `query_deadline`s
+    /// when the batch must first change the text of an open document.
     pub fn definition_many(
         &mut self,
         queries: &[PositionQuery<'_>],
@@ -4494,6 +4694,25 @@ impl Client {
     /// The capability is checked once, before anything is sent: a server that
     /// did not advertise `implementationProvider` is asked nothing, no
     /// document is opened, and every query gets [`LspError::Unsupported`].
+    ///
+    /// A server that goes silent stops the batch: once one query runs out its
+    /// `query_deadline` unanswered while the server is ready and has
+    /// answered nothing sent at or after that query's request, that query gets
+    /// [`LspError::QueryDeadline`]; every query still in flight is cancelled
+    /// with `$/cancelRequest`, and each of those, any due a retry and every
+    /// query not yet sent get [`LspError::BatchStopped`] at once, or the
+    /// transport error when a cancel cannot be written. A query the server
+    /// keeps refusing, or leaves unanswered while it answers the others,
+    /// ends alone and stops nothing. A server that answers in arrival order
+    /// and is stuck on one request past its deadline does stop the batch:
+    /// the queries behind that request get `BatchStopped` where they would
+    /// have been answered later.
+    ///
+    /// The batch ends about one `query_deadline` after the server's last
+    /// answer when `call_timeout` is at least `query_deadline`; up to
+    /// `query_deadline` + `call_timeout` + `query_retry` after it when a
+    /// shorter `call_timeout` retries first; up to two `query_deadline`s
+    /// when the batch must first change the text of an open document.
     pub fn implementation_many(
         &mut self,
         queries: &[PositionQuery<'_>],
@@ -12425,6 +12644,305 @@ mod tests {
                 is_fatal_transport(&err),
                 "t{}: want a fatal transport error the pool respawns on, got {err:?}",
                 i + 2
+            );
+        }
+    }
+
+    /// A server for `outgoingCalls` batches that answers in arrival order:
+    /// `answer` gets how many such requests came before this one and the
+    /// target's name, and says how long to wait before answering, or `None`
+    /// for never. Reports each request it reads as (target name, id), and the
+    /// id of each `$/cancelRequest`.
+    fn spawn_batch_server(
+        server_conn: (PipeReader, PipeWriter),
+        mut answer: impl FnMut(usize, &str) -> Option<Duration> + Send + 'static,
+    ) -> (mpsc::Receiver<(String, u64)>, mpsc::Receiver<u64>) {
+        let (asked_tx, asked_rx) = mpsc::channel();
+        let (cancel_tx, cancel_rx) = mpsc::channel();
+        let (reader, mut w) = server_conn;
+        thread::spawn(move || {
+            let mut r = BufReader::new(reader);
+            let mut asked = 0;
+            while let Ok(Some(body)) = read_frame(&mut r) {
+                let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+                    continue;
+                };
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                match msg.get("method").and_then(Value::as_str) {
+                    Some("$/cancelRequest") => {
+                        let _ = cancel_tx.send(msg["params"]["id"].as_u64().unwrap_or(0));
+                    }
+                    Some(OUTGOING_CALLS) => {
+                        let name = msg["params"]["item"]["name"].as_str().unwrap_or("?");
+                        let _ = asked_tx.send((name.to_string(), id.as_u64().unwrap_or(0)));
+                        if let Some(delay) = answer(asked, name) {
+                            thread::sleep(delay);
+                            reply_ok(&mut w, &id, callee_of(&msg["params"]));
+                        }
+                        asked += 1;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        (asked_rx, cancel_rx)
+    }
+
+    /// A client whose asks are past `query_deadline` once `call_timeout`
+    /// runs out, so an unanswered ask ends without a retry, as with equal
+    /// bounds. The bounds are wide beside the test servers' own delays, so a
+    /// busy machine cannot make an answered ask run out.
+    fn silence_client(conn: (PipeReader, PipeWriter)) -> Client {
+        let mut c = query_client(conn);
+        c.call_timeout = Duration::from_millis(500);
+        c.query_deadline = Duration::from_millis(400);
+        c
+    }
+
+    #[test]
+    fn a_batch_stops_once_an_ask_runs_out_on_a_silent_server() {
+        let (client_conn, server_conn) = conn_pair();
+        // Answers the first two requests 50 ms apart, then reads on and
+        // answers nothing of this batch; answers every ask of the next one.
+        // The asks sent on those answers are still in flight, short of their
+        // `call_timeout`, when t2 stops the batch.
+        let (asked, cancelled) = spawn_batch_server(server_conn, |n, name| {
+            if name.starts_with('u') {
+                Some(Duration::ZERO)
+            } else {
+                (n < 2).then_some(Duration::from_millis(50))
+            }
+        });
+        let mut c = silence_client(client_conn);
+        let targets: Vec<CallTarget> = (0..200)
+            .map(|i| call_target(&format!("t{i}"), "/work/main.rs", i))
+            .collect();
+        let answers = c.outgoing_calls_many(&targets, in_flight(4));
+        assert_eq!(answers.len(), targets.len(), "one outcome per ask");
+        let mut answers = answers.into_iter();
+        for i in 0..2 {
+            let calls = answers.next().expect("answer").expect("answered");
+            assert_eq!(calls[0].to.name, format!("callee_of_t{i}"));
+        }
+        match answers.next().expect("answer") {
+            Err(LspError::QueryDeadline { method, path, .. }) => {
+                assert_eq!(method, OUTGOING_CALLS);
+                assert_eq!(path, "/work/main.rs");
+            }
+            other => panic!("t2 ran out: want QueryDeadline, got {other:?}"),
+        }
+        for (i, answer) in answers.enumerate().map(|(i, a)| (i + 3, a)) {
+            match answer {
+                Err(LspError::BatchStopped {
+                    method,
+                    path,
+                    sent,
+                    at,
+                    cause,
+                }) => {
+                    assert_eq!(method, OUTGOING_CALLS, "t{i}");
+                    assert_eq!(path, "/work/main.rs", "t{i}");
+                    assert_eq!(sent, i < 6, "t{i}: in flight when the batch stopped");
+                    assert_eq!(at, 2, "t{i}: stopped by t2");
+                    assert!(
+                        matches!(*cause, LspError::QueryDeadline { .. }),
+                        "t{i}: {cause:?}"
+                    );
+                }
+                other => panic!("t{i}: want BatchStopped, got {other:?}"),
+            }
+        }
+        // The cancels follow the requests on the wire, so once all have
+        // arrived the server has read every request it will ever see.
+        let cancels: HashSet<u64> = (0..3)
+            .map(|_| {
+                cancelled
+                    .recv_timeout(Duration::from_secs(1))
+                    .expect("a $/cancelRequest per ask in flight")
+            })
+            .collect();
+        let asked: Vec<(String, u64)> = asked.try_iter().collect();
+        let names: Vec<&str> = asked.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["t0", "t1", "t2", "t3", "t4", "t5"],
+            "the server got the two it answered and one window, nothing more"
+        );
+        let in_flight_ids: HashSet<u64> = asked[3..].iter().map(|(_, id)| *id).collect();
+        assert_eq!(
+            cancels, in_flight_ids,
+            "each request in flight was cancelled"
+        );
+        assert!(
+            lock(&c.pending).is_empty(),
+            "no cancelled request is still awaited"
+        );
+        // The client is still good for the next batch.
+        let next: Vec<CallTarget> = (0..3)
+            .map(|i| call_target(&format!("u{i}"), "/work/main.rs", i))
+            .collect();
+        for (i, answer) in c
+            .outgoing_calls_many(&next, in_flight(4))
+            .into_iter()
+            .enumerate()
+        {
+            let calls = answer.unwrap_or_else(|e| panic!("u{i}: {e}"));
+            assert_eq!(calls[0].to.name, format!("callee_of_u{i}"));
+        }
+    }
+
+    #[test]
+    fn a_slow_answer_inside_its_deadline_stops_no_batch() {
+        let (client_conn, server_conn) = conn_pair();
+        let (asked, _) = spawn_batch_server(server_conn, |_, name| {
+            Some(if name == "t3" {
+                Duration::from_millis(20)
+            } else {
+                Duration::ZERO
+            })
+        });
+        let mut c = silence_client(client_conn);
+        let targets: Vec<CallTarget> = (0..8)
+            .map(|i| call_target(&format!("t{i}"), "/work/main.rs", i))
+            .collect();
+        for (i, answer) in c
+            .outgoing_calls_many(&targets, in_flight(4))
+            .into_iter()
+            .enumerate()
+        {
+            let calls = answer.unwrap_or_else(|e| panic!("t{i}: {e}"));
+            assert_eq!(calls[0].to.name, format!("callee_of_t{i}"));
+        }
+        let mut names: Vec<String> = asked.try_iter().map(|(name, _)| name).collect();
+        names.sort();
+        let want: Vec<String> = (0..8).map(|i| format!("t{i}")).collect();
+        assert_eq!(names, want, "each ask sent once");
+    }
+
+    #[test]
+    fn an_ask_unanswered_while_the_server_answers_the_rest_ends_alone() {
+        let (client_conn, server_conn) = conn_pair();
+        // Slow enough that the batch is still running when t2 runs out: 39
+        // answers at 20 ms each outlast its 500 ms `call_timeout`.
+        let (asked, _) = spawn_batch_server(server_conn, |_, name| {
+            (name != "t2").then_some(Duration::from_millis(20))
+        });
+        let mut c = silence_client(client_conn);
+        let targets: Vec<CallTarget> = (0..40)
+            .map(|i| call_target(&format!("t{i}"), "/work/main.rs", i))
+            .collect();
+        for (i, answer) in c
+            .outgoing_calls_many(&targets, in_flight(4))
+            .into_iter()
+            .enumerate()
+        {
+            if i == 2 {
+                assert!(
+                    matches!(answer, Err(LspError::QueryDeadline { .. })),
+                    "t2 is never answered: {answer:?}"
+                );
+                continue;
+            }
+            let calls = answer.unwrap_or_else(|e| panic!("t{i}: {e}"));
+            assert_eq!(calls[0].to.name, format!("callee_of_t{i}"));
+        }
+        let mut names: Vec<String> = asked.try_iter().map(|(name, _)| name).collect();
+        names.sort();
+        let mut want: Vec<String> = (0..40).map(|i| format!("t{i}")).collect();
+        want.sort();
+        assert_eq!(names, want, "each ask sent once");
+    }
+
+    #[test]
+    fn a_batch_does_not_stop_while_the_server_is_not_ready() {
+        let (client_conn, server_conn) = conn_pair();
+        let (reader, mut w) = server_conn;
+        thread::spawn(move || {
+            let _ = write_frame(&mut w, &quiescent_frame(true));
+            let mut r = BufReader::new(reader);
+            while let Ok(Some(body)) = read_frame(&mut r) {
+                let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+                    continue;
+                };
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                if id.is_null() {
+                    continue;
+                }
+                if msg.get("method").and_then(Value::as_str) != Some(OUTGOING_CALLS) {
+                    reply_err(&mut w, &id, "method not found");
+                    continue;
+                }
+                // Starts loading while the request waits, and never answers
+                // it or says it is ready again.
+                thread::sleep(Duration::from_millis(30));
+                let _ = write_frame(&mut w, &quiescent_frame(false));
+            }
+        });
+        let mut c = quiescent_client(client_conn);
+        c.call_timeout = Duration::from_millis(300);
+        c.query_deadline = Duration::from_millis(200);
+        round_trip(&mut c);
+        let targets: Vec<CallTarget> = (0..3)
+            .map(|i| call_target(&format!("t{i}"), "/work/main.rs", i))
+            .collect();
+        let answers = within(Duration::from_secs(10), move || {
+            c.outgoing_calls_many(&targets, in_flight(1))
+        });
+        let mut answers = answers.into_iter();
+        let first = answers.next().expect("answer");
+        assert!(
+            matches!(first, Err(LspError::QueryDeadline { .. })),
+            "t0 ran out: {first:?}"
+        );
+        for (i, answer) in answers.enumerate().map(|(i, a)| (i + 1, a)) {
+            assert!(
+                matches!(answer, Err(LspError::NotReadyDeadline { .. })),
+                "t{i} waits for a loading server as before, never BatchStopped: {answer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cancel_that_cannot_be_written_gives_every_remaining_ask_the_transport_error() {
+        let (client_conn, server_conn) = conn_pair();
+        let (reader, w) = server_conn;
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            let mut r = BufReader::new(reader);
+            let mut asked = 0;
+            while asked < 4 {
+                let Ok(Some(body)) = read_frame(&mut r) else {
+                    break;
+                };
+                let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+                    continue;
+                };
+                if msg.get("method").and_then(Value::as_str) == Some(OUTGOING_CALLS) {
+                    asked += 1;
+                }
+            }
+            // Stops reading, so the client's next write finds the pipe
+            // closed; its own end stays open, so the read loop goes on.
+            drop(r);
+            let _ = done_rx.recv();
+            drop(w);
+        });
+        let mut c = silence_client(client_conn);
+        let targets: Vec<CallTarget> = (0..8)
+            .map(|i| call_target(&format!("t{i}"), "/work/main.rs", i))
+            .collect();
+        let answers = c.outgoing_calls_many(&targets, in_flight(4));
+        drop(done_tx);
+        let mut answers = answers.into_iter();
+        let first = answers.next().expect("answer");
+        assert!(
+            matches!(first, Err(LspError::QueryDeadline { .. })),
+            "t0 ran out: {first:?}"
+        );
+        for (i, answer) in answers.enumerate().map(|(i, a)| (i + 1, a)) {
+            assert!(
+                matches!(&answer, Err(e) if is_fatal_transport(e)),
+                "t{i}: the cancel found the pipe closed, so a dead server: {answer:?}"
             );
         }
     }

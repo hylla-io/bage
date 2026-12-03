@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.25.0 — a batch stops when the server goes silent (source breaks)
+
+### Source breaks
+
+- `lsp::LspError` gains `BatchStopped { method, path, sent, at, cause }`. An exhaustive match
+  needs its arm. It is not fatal to the transport.
+
+### Changed
+
+- `prepare_call_hierarchy_many`, `outgoing_calls_many`, `definition_many` and
+  `implementation_many` stop when the server goes silent. When an ask runs out its
+  `query_deadline` with no answer while the server is ready, and the server has answered nothing
+  sent at or after that ask's request, that ask ends as `QueryDeadline`, every request still in
+  flight is cancelled with `$/cancelRequest`, and every ask in flight, due a retry or not yet
+  sent ends at once as `BatchStopped`: `at` is the index of the ask that ran out, `cause` its
+  `QueryDeadline`, `sent` whether this ask's request was ever written. When a cancel cannot be
+  written, those asks get that transport error instead, so a dead server shows as one. Silence
+  while the server is not ready stops nothing: those asks keep their `NotReadyDeadline`.
+- Before, every window waited out its own deadline in turn: 315 asks in windows of 8 at 600 s
+  took about 6.7 hours. Now the batch ends about one `query_deadline` after the server's last
+  answer when `call_timeout` is at least `query_deadline`; up to `query_deadline` +
+  `call_timeout` + `query_retry` when a shorter `call_timeout` retries first; up to two
+  `query_deadline`s when the batch must first change the text of an open document.
+- An ask the server keeps refusing, or leaves unanswered while it answers later ones, still ends
+  alone, and the others go on. A server that answers in arrival order and is stuck on one
+  request past its deadline now stops the batch: the asks behind that request get
+  `BatchStopped` where before they were answered later. There is no setting.
+
 ## 0.24.0 — Markdown links and code
 
 ### Added
