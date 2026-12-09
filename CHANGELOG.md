@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.25.2 — serde 1.0.230 replaces the yanked 1.0.229
+
+### Changed
+
+- `serde` moves from `=1.0.229` to `=1.0.230`. Release 1.0.229 was yanked from crates.io. The pin
+  is exact, so a host that pins `serde` exactly moves its own pin to `=1.0.230` with this
+  release.
+- No API of bage changes.
+
 ## 0.25.1 — serde_json 1.0.157 closes three advisories
 
 ### Changed
