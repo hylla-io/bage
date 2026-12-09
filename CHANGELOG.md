@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.25.1 — serde_json 1.0.157 closes three advisories
+
+### Changed
+
+- `serde_json` moves from `=1.0.151` to `=1.0.157`. That release closes RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659. The pin is exact, so a host that pins `serde_json`
+  exactly moves its own pin to `=1.0.157` with this release.
+- No API of bage changes.
+
 ## 0.25.0 — a batch stops when the server goes silent (source breaks)
 
 ### Source breaks
