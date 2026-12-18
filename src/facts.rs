@@ -1365,8 +1365,10 @@ pub use type_uses::{TypeOccurrence, TypePosition};
 /// Generic arguments, references, pointers, arrays, tuples and `dyn`/`impl`
 /// bounds keep the enclosing position. Typed closure parameters count too.
 /// A TS tuple alias supplies tuple fields; a tuple inside a field, parameter
-/// or result keeps that site's position. Declaration names, `Self`, in-scope
-/// generic parameters and value paths are not type uses.
+/// or result keeps that site's position, as do nested function types.
+/// Declaration names, `Self`, in-scope type parameters and paths rooted in
+/// either (`Self::Item`, `T::Out`) are not uses. Standalone TS index signatures,
+/// Rust tuple aliases and value paths are outside these four positions.
 pub fn extract_scopes_with_types(opened: &OpenedFile) -> (Scopes, Vec<TypeOccurrence>) {
     let mut types = TypeUses::default();
     let collect = matches!(opened.lang, Lang::Rust | Lang::TypeScript | Lang::Tsx);
@@ -1597,6 +1599,9 @@ fn walk_scopes<'t>(
         walk_scopes(lang, c, into, src, scopes, out, globals);
     }
     out.ancestors.pop();
+    if let Some(types) = &mut out.types {
+        types.leave();
+    }
 }
 
 /// Whether `child` is the `alternative` (else / else-if) branch of a Rust
@@ -5671,6 +5676,86 @@ mod parse_once_tests {
             lang,
             tree: Adapter::new().parse(lang, src).unwrap(),
         }
+    }
+
+    #[test]
+    fn type_occurrences_in_callable_types_keep_the_declaration_site() {
+        use TypePosition::{Field, Parameter, Result};
+        let rust = "struct S { f: fn(A) -> B } fn g(cb: impl Fn(C) -> D) -> fn(E) -> F { todo!() }";
+        let ts =
+            "interface I { f: (a: A) => B } function g(cb: (c: C) => D): (e: E) => F { throw 0 }";
+        for (path, src) in [("a.rs", rust), ("a.ts", ts), ("a.tsx", ts)] {
+            let (_, uses) = extract_scopes_with_types(&opened(path, src.as_bytes()));
+            let mut expected = vec![
+                ("A", Field),
+                ("B", Field),
+                ("C", Parameter),
+                ("D", Parameter),
+                ("E", Result),
+                ("F", Result),
+            ];
+            if path == "a.rs" {
+                expected.insert(2, ("Fn", Parameter));
+            }
+            assert_eq!(
+                uses.iter()
+                    .map(|u| (u.name.as_str(), u.position))
+                    .collect::<Vec<_>>(),
+                expected,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn type_occurrences_exclude_patterns_and_local_paths() {
+        let src = b"struct S<T> { x: T::Out, y: Self::Item, z: lib::T } fn f() { let c = |Point { x, y }| x; } type P = (A,B);";
+        let (_, uses) = extract_scopes_with_types(&opened("a.rs", src));
+        assert_eq!(
+            uses.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(),
+            ["T"]
+        );
+    }
+
+    #[test]
+    fn type_occurrences_respect_mapped_and_inferred_names() {
+        let src = b"interface S { m: { [K in Keys]: K }; n: X extends Box<infer U> ? U : U; k: K; [key: string]: Foo }";
+        for path in ["a.ts", "a.tsx"] {
+            let (_, uses) = extract_scopes_with_types(&opened(path, src));
+            assert_eq!(
+                uses.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(),
+                ["Keys", "X", "Box", "U", "K"]
+            );
+            assert_eq!(
+                uses[3].start_byte,
+                src.windows(3).position(|w| w == b": U").unwrap() + 2
+            );
+        }
+    }
+
+    #[test]
+    fn type_occurrences_in_aliases_need_a_real_site() {
+        let src = b"type F = (x: NotAParameter) => NotAResult; type Check<X> = X extends Box<infer U> ? { v: U } : { v: Fallback };";
+        let (_, uses) = extract_scopes_with_types(&opened("a.ts", src));
+        assert_eq!(
+            uses.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(),
+            ["Fallback"]
+        );
+    }
+
+    #[test]
+    fn type_occurrences_wide_declarations() {
+        let mut src = String::from("interface Wide<T> {");
+        for i in 0..4096 {
+            src.push_str(&format!(" f{i}: (t: T) => A;"));
+        }
+        src.push('}');
+        for i in 0..4096 {
+            src.push_str(&format!(" interface I{i} {{ v: B }}"));
+        }
+        let (_, uses) = extract_scopes_with_types(&opened("wide.d.ts", src.as_bytes()));
+        assert_eq!(uses.len(), 8192);
+        assert!(uses.iter().all(|u| u.position == TypePosition::Field));
     }
 
     #[test]
