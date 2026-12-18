@@ -30,7 +30,8 @@ pub use crate::facts::{ExportFact, ExportKind, Facts, ImportFact, ImportedItem, 
 // facade alongside outline, tier-2 sites, and facts; like them it is DISPOSABLE
 // (re-derived per parse) and never touches the outline contract.
 pub use crate::facts::{
-    Binding, Occurrence, Resolution, Scope, ScopeKind, ScopeTree, Scopes, extract_scopes,
+    Binding, Occurrence, Resolution, Scope, ScopeKind, ScopeTree, Scopes, TypeOccurrence,
+    TypePosition, extract_scopes, extract_scopes_with_types,
 };
 
 /// Errors from the read-only inspection surface.

@@ -1353,13 +1353,35 @@ pub enum Scopes {
 /// chain — local bindings shadow imports, a name unreachable via the chain is
 /// `Undecidable` (no file-wide import fallback for body imports).
 pub fn extract_scopes(opened: &OpenedFile) -> Scopes {
+    scopes_impl(opened, None)
+}
+
+mod type_uses;
+use type_uses::TypeUses;
+pub use type_uses::{TypeOccurrence, TypePosition};
+
+/// Like [`extract_scopes`], with a separate source-ordered stream of type uses
+/// from the same walk. Only Rust, TypeScript and TSX produce this stream.
+/// Generic arguments, references, pointers, arrays, tuples and `dyn`/`impl`
+/// bounds keep the enclosing position. Typed closure parameters count too.
+/// A TS tuple alias supplies tuple fields; a tuple inside a field, parameter
+/// or result keeps that site's position. Declaration names, `Self`, in-scope
+/// generic parameters and value paths are not type uses.
+pub fn extract_scopes_with_types(opened: &OpenedFile) -> (Scopes, Vec<TypeOccurrence>) {
+    let mut types = TypeUses::default();
+    let collect = matches!(opened.lang, Lang::Rust | Lang::TypeScript | Lang::Tsx);
+    let scopes = scopes_impl(opened, collect.then_some(&mut types));
+    (scopes, types.occurrences)
+}
+
+fn scopes_impl(opened: &OpenedFile, types: Option<&mut TypeUses>) -> Scopes {
     let lang = opened.lang;
     let Some(queries) = Queries::of(lang) else {
         return Scopes::Unsupported { lang };
     };
     let src = opened.tree.source.as_slice();
     with_root(opened, queries.grammar(), |root| {
-        Scopes::Supported(scope_tree(lang, queries, root, src))
+        Scopes::Supported(scope_tree(lang, queries, root, src, types))
     })
     // Total parse failure over bytes the outline already parsed is
     // unreachable in practice; degrade to a bare module scope rather than
@@ -1383,7 +1405,13 @@ pub fn extract_scopes(opened: &OpenedFile) -> Scopes {
 }
 
 /// Builds the scope tree of the file under `root` (see [`extract_scopes`]).
-fn scope_tree(lang: Lang, queries: &Queries, root: TsNode, src: &[u8]) -> ScopeTree {
+fn scope_tree(
+    lang: Lang,
+    queries: &Queries,
+    root: TsNode,
+    src: &[u8],
+    types: Option<&mut TypeUses>,
+) -> ScopeTree {
     let module_scope = |root: TsNode| Scope {
         parent: None,
         kind: ScopeKind::Module,
@@ -1406,6 +1434,7 @@ fn scope_tree(lang: Lang, queries: &Queries, root: TsNode, src: &[u8]) -> ScopeT
     };
     let mut scopes = vec![module_scope(root)];
     let mut out = WalkOut {
+        types,
         occurrences: Vec::new(),
         import_decls: Vec::new(),
         ancestors: vec![root],
@@ -1424,6 +1453,9 @@ fn scope_tree(lang: Lang, queries: &Queries, root: TsNode, src: &[u8]) -> ScopeT
     // has no occurrence either, so dropping it changes no resolution.
     for scope in &mut scopes {
         scope.bindings.retain(|b| !is_blank(lang, &b.name));
+    }
+    if let Some(types) = out.types {
+        types.resolve(&scopes);
     }
     let occurrences = out
         .occurrences
@@ -1452,7 +1484,8 @@ fn scope_tree(lang: Lang, queries: &Queries, root: TsNode, src: &[u8]) -> ScopeT
 /// BF2). Both are resolved AFTER the walk (occurrences → [`resolve_name`];
 /// import decls → per-scope `import_bindings`). Bundled so the recursive walker
 /// threads one accumulator, not two.
-struct WalkOut<'t> {
+struct WalkOut<'t, 'a> {
+    types: Option<&'a mut TypeUses>,
     /// Buffered occurrences: `(name, enclosing_scope, start_byte, end_byte, line)`.
     occurrences: Vec<(String, usize, usize, usize, usize)>,
     /// Import/use statement nodes paired with their lexically-enclosing scope.
@@ -1476,7 +1509,7 @@ fn walk_scopes<'t>(
     cur: usize,
     src: &[u8],
     scopes: &mut Vec<Scope>,
-    out: &mut WalkOut<'t>,
+    out: &mut WalkOut<'t, '_>,
     globals: &HashSet<String>,
 ) {
     let kind = node.kind();
@@ -1545,6 +1578,9 @@ fn walk_scopes<'t>(
                 node.start_position().row + 1,
             ));
         }
+    }
+    if let Some(types) = &mut out.types {
+        types.visit(node, cur, src, &out.ancestors);
     }
     out.ancestors.push(node);
     // A cursor steps to each next sibling in constant time; asking for the
@@ -3618,7 +3654,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join(name);
         std::fs::write(&p, content).unwrap();
-        match extract_scopes(&open_file(p.to_str().unwrap()).unwrap()) {
+        let file = open_file(p.to_str().unwrap()).unwrap();
+        let old = extract_scopes(&file);
+        assert_eq!(old, extract_scopes_with_types(&file).0);
+        match old {
             Scopes::Supported(t) => t,
             Scopes::Unsupported { lang } => panic!("expected Supported, got Unsupported({lang})"),
         }
@@ -5631,6 +5670,113 @@ mod parse_once_tests {
             path: path.to_string(),
             lang,
             tree: Adapter::new().parse(lang, src).unwrap(),
+        }
+    }
+
+    #[test]
+    fn type_occurrences_follow_owners_not_value_bindings() {
+        use Resolution::{ImportedName, Undecidable};
+        use TypePosition::{Field, TupleField};
+        let rust = "use lib::T; trait I { fn f<T>(x: T) -> T; } fn g<T>() { struct Inner(T); } mod m { struct C { v: T } }";
+        let ts = "import type {T} from 'lib'; interface I { f<T>(x: T): T } type Pair = [value: T]; class C { v: Other = make<T>(); }";
+        for (path, src, last) in [
+            ("a.rs", rust, "T"),
+            ("a.ts", ts, "Other"),
+            ("a.tsx", ts, "Other"),
+        ] {
+            let (_, uses) = extract_scopes_with_types(&opened(path, src.as_bytes()));
+            assert_eq!(
+                uses.iter()
+                    .map(|u| (u.name.as_str(), u.position, u.resolution))
+                    .collect::<Vec<_>>(),
+                [("T", TupleField, ImportedName), (last, Field, Undecidable)],
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn type_occurrences_cover_sites_and_bindings() {
+        use Resolution::{ImportedName, LocalBinding, Undecidable};
+        use TypePosition::{Field, Parameter, Result, TupleField};
+        let rust = "use lib::Plan; struct Local; struct C<T> { café: a::b::Plan, t: T }\nstruct Pair(Local); fn f<T>(Plan: Plan, t: T) -> End { todo!() }";
+        let ts = "import {Plan} from 'lib'; interface Local {} interface C<T> { café: a.b.Plan; t: T }\ntype Pair = [Local]; function f<T>(Plan: Plan, t: T): End { throw 0 }";
+        for (path, src, prefix) in [
+            ("a.rs", rust, "a::b"),
+            ("a.ts", ts, "a.b"),
+            ("a.tsx", ts, "a.b"),
+        ] {
+            let (Scopes::Supported(tree), uses) =
+                extract_scopes_with_types(&opened(path, src.as_bytes()))
+            else {
+                panic!("{path}")
+            };
+            assert_eq!(uses.len(), 4, "{path}: {uses:?}");
+            for (site, (name, position, qualifier, line, resolution)) in uses.iter().zip([
+                ("Plan", Field, Some(prefix), 1, Undecidable),
+                ("Local", TupleField, None, 2, LocalBinding { scope: 0 }),
+                ("Plan", Parameter, None, 2, ImportedName),
+                ("End", Result, None, 2, Undecidable),
+            ]) {
+                assert_eq!(
+                    (&src[site.start_byte..site.end_byte], site.name.as_str()),
+                    (name, name)
+                );
+                let start = if position == Field {
+                    src.find(prefix).unwrap() + prefix.len() + if path == "a.rs" { 2 } else { 1 }
+                } else {
+                    src.rfind(name).unwrap()
+                };
+                assert_eq!(site.start_byte, start);
+                assert!(site.scope < tree.scopes.len());
+                assert_eq!(
+                    (
+                        site.position,
+                        site.qualifier.as_deref(),
+                        site.line,
+                        site.resolution
+                    ),
+                    (position, qualifier, line, resolution),
+                    "{path}: {site:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn type_occurrences_keep_outer_position_through_wrappers() {
+        use TypePosition::{Field, Parameter, Result};
+        for (path, src) in [
+            (
+                "a.rs",
+                "struct S<T> { v: Vec<Option<&'static CallsPlan>>, w: (*const Ptr, [Item; 2]), d: &'static dyn Trait, t: T, s: Self } fn f() -> impl Bound { let c = |x: Arg| x; c }",
+            ),
+            (
+                "a.ts",
+                "interface S<T> { v: Vec<Option<CallsPlan>>; w: [Ptr, Item[]]; d: Trait; t: T } const f = (): Bound => (x: Arg) => x;",
+            ),
+            (
+                "a.tsx",
+                "class S<T> { v: Vec<Option<CallsPlan>>; w: [Ptr, Item[]]; d: Trait; t: T } const f = (): Bound => (x: Arg) => x;",
+            ),
+        ] {
+            let (_, uses) = extract_scopes_with_types(&opened(path, src.as_bytes()));
+            assert_eq!(
+                uses.iter()
+                    .map(|u| (u.name.as_str(), u.position))
+                    .collect::<Vec<_>>(),
+                [
+                    ("Vec", Field),
+                    ("Option", Field),
+                    ("CallsPlan", Field),
+                    ("Ptr", Field),
+                    ("Item", Field),
+                    ("Trait", Field),
+                    ("Bound", Result),
+                    ("Arg", Parameter)
+                ],
+                "{path}"
+            );
         }
     }
 
