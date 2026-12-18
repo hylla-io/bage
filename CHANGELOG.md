@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.26.0 — type uses in Rust, TypeScript and TSX
+
+### Added
+
+- `extract_scopes_with_types` returns the same scopes as `extract_scopes` plus a separate
+  list of type names used in named fields, tuple fields, parameters and results. Each
+  `TypeOccurrence` records the position, scope, resolution, line and exact byte span of the
+  name. In `calls: a::b::Plan`, the span covers `Plan` and the qualifier is `a::b`.
+  Nested function types keep the enclosing position. `TypePosition` is non-exhaustive.
+  Standalone TypeScript index signatures and Rust tuple aliases are outside these positions.
+- `extract_scopes` and all existing fact shapes are unchanged.
+
 ## 0.25.2 — serde 1.0.230 replaces the yanked 1.0.229
 
 ### Changed
