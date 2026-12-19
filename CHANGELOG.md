@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.26.1 — patch steps of three pins
+
+### Changed
+
+- `clap` moves from `=4.6.7` to `=4.6.10`, `thiserror` from `=2.0.20` to `=2.0.21` and
+  `xxhash-rust` from `=0.8.18` to `=0.8.21`. The pins are exact, so a host that pins one of the
+  three exactly moves its own pin with this release.
+- No API of bage changes.
+
 ## 0.26.0 — type uses in Rust, TypeScript and TSX
 
 ### Added
